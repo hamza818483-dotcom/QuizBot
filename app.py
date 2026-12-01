@@ -2497,6 +2497,23 @@ async def _run_lms_pagewise_send_job(job_id: str, channel_id: str, thread_id: in
     job unchanged; no new status/cancel routes needed.
     """
     job = LMS_SEND_JOBS[job_id]
+    dm_msg_id = None
+    dm_kb = {"inline_keyboard": [[{"text": "🛑 Cancel", "callback_data": f"lmscancel_{job_id}"}]]}
+
+    def _dm_progress_text(status_line: str) -> str:
+        _b_done = job.get("batches_done", 0)
+        _b_total = job.get("batches_total", len(pages))
+        _pct = int(_b_done * 100 / _b_total) if _b_total else 0
+        _elapsed = int(time.time() - job.get("started_at", time.time()))
+        _emins, _esecs = divmod(_elapsed, 60)
+        return (
+            f"🟥 LMS Mulboi Pagewise — {book_title or 'MCQ'}\n"
+            f"{status_line}\n"
+            f"✅ MCQ পাঠানো হয়েছে: {job.get('sent_total', 0)}\n"
+            f"📄 পেইজ: {_b_done}/{_b_total} ({_pct}%)\n"
+            f"⏱️ সময়: {_emins}:{_esecs:02d}"
+        )
+
     try:
         is_admin, admin_err = await _check_bot_admin(channel_id)
         if not is_admin:
@@ -2505,7 +2522,22 @@ async def _run_lms_pagewise_send_job(job_id: str, channel_id: str, thread_id: in
             asyncio.create_task(_lms_job_db_write(job_id, job))
             return
         job["status"] = "running"
+        job.setdefault("started_at", time.time())
         asyncio.create_task(_lms_job_db_write(job_id, job))
+
+        # DM progress + Cancel button to the bot owner — mirrors the
+        # topic-wise LMS send job's own DM (lmscancel_ callback already
+        # handles any LMS_SEND_JOBS job_id generically, pagewise included).
+        try:
+            dm_r = await tg_post("sendMessage", {
+                "chat_id": OWNER_ID,
+                "text": _dm_progress_text("⏳ শুরু হচ্ছে..."),
+                "reply_markup": dm_kb,
+            })
+            if dm_r.get("ok"):
+                dm_msg_id = dm_r["result"]["message_id"]
+        except Exception as e:
+            logger.warning(f"[LMS-Pagewise] DM progress start failed: {e}")
 
         if not thread_id:
             auto_thread_id = await _create_forum_topic(channel_id, book_title or "Mulboi Pagewise")
@@ -2518,6 +2550,11 @@ async def _run_lms_pagewise_send_job(job_id: str, channel_id: str, thread_id: in
 
         for page in pages:
             if job.get("cancel_requested"):
+                if dm_msg_id:
+                    try:
+                        await edit_msg(OWNER_ID, dm_msg_id, _dm_progress_text("🛑 বন্ধ করা হয়েছে"), reply_markup={"inline_keyboard": []})
+                    except Exception as e:
+                        logger.warning(f"[LMS-Pagewise] DM progress cancel-edit failed: {e}")
                 break
             page_num = page.get("page_number")
             image_url = page.get("image_url")
@@ -2662,6 +2699,11 @@ async def _run_lms_pagewise_send_job(job_id: str, channel_id: str, thread_id: in
             job["batches_done"] = job.get("batches_done", 0) + 1
             job["pct"] = int(job["batches_done"] * 100 / job.get("batches_total", 1))
             asyncio.create_task(_lms_job_db_write(job_id, job))
+            if dm_msg_id:
+                try:
+                    await edit_msg(OWNER_ID, dm_msg_id, _dm_progress_text(f"⏳ চলছে... (পেইজ {page_num})"), reply_markup=dm_kb)
+                except Exception as e:
+                    logger.warning(f"[LMS-Pagewise] DM progress edit failed: {e}")
 
         # Step 5 -- final summary (per-page first-poll links) replies to the
         # FIRST page image and is pinned, same as the other LMS send flows.
@@ -2698,11 +2740,21 @@ async def _run_lms_pagewise_send_job(job_id: str, channel_id: str, thread_id: in
         job["status"] = "cancelled" if job.get("cancel_requested") else "done"
         job["pct"] = 100
         asyncio.create_task(_lms_job_db_write(job_id, job))
+        if dm_msg_id and not job.get("cancel_requested"):
+            try:
+                await edit_msg(OWNER_ID, dm_msg_id, _dm_progress_text("✅ সম্পন্ন"))
+            except Exception as e:
+                logger.warning(f"[LMS-Pagewise] DM progress done-edit failed: {e}")
     except Exception as e:
         logger.error(f"[LMS-Pagewise] job {job_id} failed: {e}", exc_info=True)
         job["status"] = "error"
         job["error"] = str(e)
         asyncio.create_task(_lms_job_db_write(job_id, job))
+        if dm_msg_id:
+            try:
+                await edit_msg(OWNER_ID, dm_msg_id, _dm_progress_text(f"❌ ত্রুটি: {e}"))
+            except Exception as e2:
+                logger.warning(f"[LMS-Pagewise] DM progress error-edit failed: {e2}")
 
 
 @app.post("/api/lms-send-channel-pagewise")
