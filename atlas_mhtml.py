@@ -284,6 +284,13 @@ def convert_to_english_numbers(text):
 def aggressive_clean(text):
     if not text:
         return ""
+    # Non-breaking space (U+00A0) survives verbatim from literal &nbsp;
+    # in source HTML (common in English option/explanation text, e.g.
+    # "get&nbsp;/&nbsp;got") -- nothing upstream normalizes it, so it was
+    # reaching the CSV untouched as a stray \xa0. A plain space is always
+    # the correct rendering here; this must run before any whitespace-
+    # collapsing regex below so a run of nbsp+space collapses correctly too.
+    text = text.replace('\u00a0', ' ')
     text = convert_to_english_numbers(text)
 
     # Protect already-final $^{...}$ / $_{...}$ / $\frac{...}{...}$ LaTeX
@@ -858,6 +865,26 @@ def format_content(element, img_map):
 def _format_content_inner(element, img_map):
     if not element:
         return ""
+
+    # Underlined text (<u>...</u>, or a <span style="text-decoration:
+    # underline">...</span>) marks a specific word/phrase the question is
+    # ASKING ABOUT (e.g. "The underlined word is a/an-", "Identify the
+    # underlined part") -- it's semantically load-bearing, not just
+    # formatting. Left unhandled, get_text() silently drops the fact it was
+    # underlined and the word survives as indistinguishable plain text,
+    # making the question unanswerable from the extracted text alone (e.g.
+    # "I am...collecting material for my story. The underlined word is
+    # a/an-" with no way to tell which word was underlined). Mark it with a
+    # bracket tag, [u]word[/u] -- readable in a CSV cell, survives
+    # get_text() flattening, needs no separate column, and (unlike a
+    # double-underscore marker) contains no underscore character, so it
+    # can't be misread by aggressive_clean()'s bare "_word" subscript-
+    # rebuild regex downstream (that regex turns a literal leading
+    # underscore into broken LaTeX, e.g. "_word" -> "$_{word}$").
+    for u_tag in element.find_all('u'):
+        u_tag.replace_with('[u]' + u_tag.get_text() + '[/u]')
+    for u_span in element.find_all('span', style=lambda s: s and 'underline' in s.replace(' ', '').lower()):
+        u_span.replace_with('[u]' + u_span.get_text() + '[/u]')
 
     for hidden in element.find_all(['annotation', 'script', 'mjx-assistive-mathml']):
         hidden.decompose()

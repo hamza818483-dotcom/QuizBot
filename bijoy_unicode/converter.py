@@ -38,7 +38,11 @@ def convert_bijoy_to_unicode(text: str) -> str:
         str: Converted Unicode text.
     """
     # Handle punctuations
-    text = re.sub('([.,!?();:-])', r'\t\1', text)
+    # Includes '।' (Bengali daari) and '॥' -- without a tab boundary here,
+    # a trailing daari with no following space gets pulled into the
+    # preceding e-kar/pre-kar segment by rearrange_bijoy_text's lookahead
+    # and reordered along with it (e.g. "e‡m।" -> "বস।ে" instead of "বসে।").
+    text = re.sub('([.,!?();:।॥-])', r'\t\1', text)
     text = re.sub('[\r\t\f\v  ]{2,}', ' ', text)
     
     # Handle new lines
