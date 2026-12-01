@@ -886,6 +886,19 @@ def _format_content_inner(element, img_map):
     for u_span in element.find_all('span', style=lambda s: s and 'underline' in s.replace(' ', '').lower()):
         u_span.replace_with('**' + u_span.get_text() + '**')
 
+    # The question's own prose often refers to the underlined part by name
+    # ("The underlined word is a/an-", "Identify the underlined part"), but
+    # since the visual underline is now a **bold** marker instead, the word
+    # "underlined"/"underline" in that prose would be stale/misleading --
+    # replace it with "marked" (case-preserved for a capitalized first
+    # letter, e.g. sentence-initial "Underlined" -> "Marked").
+    for _tn in element.find_all(string=re.compile(r'[Uu]nderlin(?:e|ed)')):
+        _new = re.sub(r'Underlined', 'Marked', str(_tn))
+        _new = re.sub(r'underlined', 'marked', _new)
+        _new = re.sub(r'Underline', 'Marked', _new)
+        _new = re.sub(r'underline', 'marked', _new)
+        _tn.replace_with(_new)
+
     for hidden in element.find_all(['annotation', 'script', 'mjx-assistive-mathml']):
         hidden.decompose()
     for hidden in element.find_all('span', class_=['katex-html', 'MJX_Assistive_MathML', 'MathJax_Preview']):
