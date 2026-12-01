@@ -1178,6 +1178,63 @@ def _format_content_inner(element, img_map):
         else:
             img.decompose()
 
+    # Bare MathML <mi>/<mn> letter-or-digit tokens left as plain siblings
+    # at this point (msub/msup/msubsup above have already been collapsed
+    # into plain text, so any <mi>/<mn> still present is a genuine single
+    # token, not a sub/superscript base) must be joined with NO space
+    # between adjacent ones, e.g. a chemical formula like NaCl written as
+    # <mi>N</mi><mi>a</mi><mi>C</mi><mi>l</mi> is four separate single-
+    # letter tokens that are logically one word, and Ca₃(PO4)₂ as
+    # <mi>C</mi><msub>a,3</msub><msub>(PO4),2</msub> is a bare <mi> "C"
+    # followed by two now-plain-text msub results. Left alone, the final
+    # get_text(separator=" ", strip=True) flatten below inserts a space at
+    # every tag/node boundary, producing "N a C l" / "C a₃(PO4)₂" instead
+    # of "NaCl" / "Ca₃(PO4)₂". Merge each maximal run of adjacent bare
+    # <mi>/<mn> tokens (optionally interleaved with the plain NavigableString
+    # text that msub/msup left behind) into one text node so no tag
+    # boundary remains between them for the separator=" " flatten to act on.
+    for mi_mn in element.find_all(['mi', 'mn']):
+        if mi_mn.find(['mi', 'mn']):
+            continue  # not a leaf token itself; its own children handle it
+        if mi_mn.find_previous_sibling() is not None and getattr(mi_mn.find_previous_sibling(), 'name', None) in ('mi', 'mn'):
+            continue  # not the start of a run -- a previous iteration already merged it
+        run_nodes = [mi_mn]
+        texts = [mi_mn.get_text(strip=True)]
+        nxt = mi_mn.next_sibling
+        while nxt is not None:
+            if getattr(nxt, 'name', None) in ('mi', 'mn') and not nxt.find(['mi', 'mn']):
+                run_nodes.append(nxt)
+                texts.append(nxt.get_text(strip=True))
+                nxt = nxt.next_sibling
+                continue
+            if isinstance(nxt, str):
+                # A plain NavigableString sibling here is almost always the
+                # already-collapsed output of a preceding msub/msup/msubsup
+                # (e.g. the "a₃" left behind after <mi>C</mi><msub>...</msub>
+                # was replaced with plain text) -- it belongs to the same
+                # token run and must stay glued with no space. The one case
+                # to still break on is genuine separating whitespace/text
+                # between unrelated tokens (e.g. a space typed between two
+                # distinct <mi> symbols in an actual multi-variable
+                # expression) -- skip joining (but still stop the run) when
+                # the string contains whitespace, since a real atom/unit
+                # symbol run never has a literal space inside it.
+                if nxt.strip() == '' and nxt != '':
+                    break
+                run_nodes.append(nxt)
+                texts.append(str(nxt))
+                nxt = nxt.next_sibling
+                continue
+            break
+        if len(run_nodes) > 1:
+            merged = ''.join(texts)
+            run_nodes[0].replace_with(merged)
+            for extra in run_nodes[1:]:
+                if isinstance(extra, str):
+                    extra.extract()
+                else:
+                    extra.decompose()
+
     # Insert real newlines at list/block-item boundaries (li, br, p) BEFORE
     # flattening to text, so numbered sub-point stems like
     # "1. আকারে ছোট  2. কান্ড ও পাতা রসালো  3. ত্বকে কিউটিকল অনুপস্থিত"
