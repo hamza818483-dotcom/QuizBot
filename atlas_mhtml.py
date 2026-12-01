@@ -3,7 +3,11 @@
 # ATLAS BOT - MHTML/HTML -> CSV Handler (ported from AtlasMasterBot)
 # Supports: Chorcha.net + Testmoz sources
 # Full LaTeX/math cleanup + imgbb image upload -> <img> tag embed
-# Output CSV schema: questions,option1..5,answer,explanation,type,section
+# Output CSV schema: questions,option1..5,answer,explanation,type,section,topic,subtopic
+#   topic    : All-in-One Exams-এর শেষ badge (যেমন "রাসায়নিক দ্রব্য সংরক্ষণ")
+#   subtopic : "স্যার" যুক্ত badge-এর স্যার অংশ (যেমন "গুহ স্যার · অনুশীলনীর
+#              অতিরিক্ত প্রশ্ন" -> "গুহ স্যার"); প্রতি MCQ-র questions-এর
+#              শুরুতে ব্যাজ হিসেবেও থাকে: "[স্যার] [Topic]"
 # ============================================================
 import os
 import re
@@ -1401,6 +1405,157 @@ def post_process(results: list) -> list:
     return [r for r in results if r.get('questions', '').strip()]
 
 
+def _group_by_topic_subtopic(results: list) -> list:
+    """Topic -> Subtopic গ্রুপিং (stable sort, first-seen order)।
+    MHTML-এ একই Topic-এর MCQ গুলো ছড়িয়ে-ছিটিয়ে থাকতে পারে (random order),
+    কিন্তু CSV-তে এক Topic-এর সব Subtopic একসাথে, তারপর পরের Topic — এই
+    ক্রমেই থাকবে। একই (topic, subtopic)-এর ভেতরে মূল ক্রম অপরিবর্তিত থাকে।
+    topic/subtopic না থাকলে ক্রম একদম বদলায় না।"""
+    if not any(r.get("topic") or r.get("subtopic") for r in results):
+        return results
+    topic_order, sub_order = {}, {}
+    for r in results:
+        t, s = r.get("topic") or "", r.get("subtopic") or ""
+        if t not in topic_order:
+            topic_order[t] = len(topic_order)
+        if (t, s) not in sub_order:
+            sub_order[(t, s)] = len(sub_order)
+    return sorted(results, key=lambda r: (
+        topic_order.get(r.get("topic") or "", 0),
+        sub_order.get((r.get("topic") or "", r.get("subtopic") or ""), 0),
+    ))
+
+
+def _allin1_split_badges(badges: list) -> tuple:
+    """All-in-One Exams badge থেকে (topic, subtopic) বের করো।
+    Site-এ প্রতি card-এ badge থাকে, যেমন:
+      ["লিংকন স্যার", "রাসায়নিক নিক্তি বা ব্যালেন্স"]
+      ["গুহ স্যার · অনুশীলনীর অতিরিক্ত প্রশ্ন", "রাসায়নিক দ্রব্য সংরক্ষণ"]
+      ["বিএসসি ইন নার্সিং", "কবির স্যার", "ল্যাবরেটরি নিরাপত্তাসামগ্রী"]
+    নিয়ম: Topic = শেষ badge; Subtopic = "স্যার" যুক্ত badge-এর স্যার অংশ
+    মাত্র — "·"-এর পরের অংশ ("অনুশীলনীর অতিরিক্ত প্রশ্ন") subtopic নয়,
+    আর প্রথম badge-এর exam tag ("বিএসসি ইন নার্সিং")-ও নয়।"""
+    badges = [b.strip() for b in (badges or []) if b and b.strip()]
+    if not badges:
+        return "", ""
+    topic = badges[-1]
+    sir = ""
+    for b in badges:
+        if "স্যার" in b:
+            for part in re.split(r"[·•|]", b):
+                if "স্যার" in part:
+                    sir = part.strip()
+                    break
+            if sir:
+                break
+    if sir and topic == sir:
+        topic = ""
+    return topic, sir
+
+
+def _allin1_flatten_katex(card):
+    """All-in-One-এর KaTeX span-এ শুধু katex-html থাকে, কোনো MathML/
+    annotation নেই — format_content() katex-html decompose করে দিলে
+    subscript digit-গুলোই হারিয়ে যেত (H₂SO₄ -> "H SO")। তাই আগেই প্রতিটা
+    span.katex-কে বদলে দাও: একক digit (সবগুলোই top:-2.55em = subscript
+    position) -> <sub>digit</sub>, যাতে format_content() সেটাকে ₂/₃/₄
+    unicode subscript বানায় (H₂SO₄); পুরো সূত্র/সমীকরণ (যেমন "H2SO4",
+    "N=Ex×10") -> plain text, ভেতরের digit-গুলো এমনিতেই জোড়া থাকে।"""
+    for span in card.find_all('span', class_='katex'):
+        txt = span.get_text().replace('\u200b', '').strip()
+        if not txt:
+            span.decompose()
+        elif re.fullmatch(r'[0-9+\-−]+', txt):
+            span.name = 'sub'
+            span.attrs = {}
+            span.clear()
+            span.string = txt
+        else:
+            span.replace_with(txt)
+
+
+# ============================================================
+# ALL IN ONE EXAMS (allin1exam.com/qb/...) — "stu-q" layout
+#   card       : article.panel.stu-q.q-card
+#   badges     : div.q-head > div.q-tags > span[data-slot="badge"]
+#                [Sir badge, Topic badge] (মাঝে মাঝে আগে exam tag-ও থাকে)
+#   question   : h3 (span.stu-q-num = নম্বর)
+#   options    : div.stu-options > button.stu-opt > span.grow
+#   answer     : button[data-state="right"] (আর sr-only "সঠিক উত্তর")
+#   explan.    : div.stu-explain
+# ============================================================
+def _parse_allin1exam(soup, img_map, progress_cb=None):
+    cards = soup.select('article.stu-q')
+    if not cards:
+        return None
+    results, skipped = [], []
+    total = len(cards)
+    for ci, card in enumerate(cards, 1):
+        try:
+            _allin1_flatten_katex(card)
+            badges = [b.get_text(strip=True)
+                      for b in card.select('.q-tags [data-slot="badge"]')]
+            if not badges:
+                badges = [b.get_text(strip=True)
+                          for b in card.select('.q-tags span')]
+            topic, subtopic = _allin1_split_badges(badges)
+
+            h3 = card.select_one('h3')
+            q_text = format_content(h3, img_map) if h3 else ""
+            q_text = re.sub(r'^\s*[0-9০-৯]+\s*[\.\)\-ঃ:]\s*', '', q_text).strip()
+            if not q_text:
+                skipped.append((ci, "question text empty"))
+                continue
+
+            opts, ans_idx = [], ""
+            for i, btn in enumerate(card.select('.stu-opt'), 1):
+                grow = btn.select_one('.grow')
+                otext = format_content(grow, img_map) if grow else ""
+                opts.append(otext.strip())
+                if btn.get('data-state') == 'right' or btn.select_one('span.sr-only'):
+                    ans_idx = str(i)
+            if len(opts) < 2:
+                skipped.append((ci, "fewer than 2 options"))
+                continue
+            options = opts[:5]
+            while len(options) < 5:
+                options.append("")
+            if not ans_idx:
+                ans_idx = "1"
+                skipped.append((ci, "no correct-answer mark found — defaulted to option 1"))
+            if options[4].strip() and ans_idx == "5":
+                options[3], ans_idx = options[4], "4"
+
+            exp_el = card.select_one('.stu-explain')
+            exp_text = format_content(exp_el, img_map).strip() if exp_el else ""
+            exp_text = re.sub(r'^\s*ব্যাখ্যা\s*', '', exp_text)
+
+            # প্রতি MCQ-তে ব্যাজ: আগে Subtopic (স্যার), তার ডানে Topic।
+            badge_parts = []
+            if subtopic:
+                badge_parts.append(f"[{subtopic}]")
+            if topic:
+                badge_parts.append(f"[{topic}]")
+            if badge_parts:
+                q_text = " ".join(badge_parts) + "\n" + q_text
+
+            results.append({"questions": q_text, "option1": options[0], "option2": options[1],
+                            "option3": options[2], "option4": options[3], "option5": "",
+                            "answer": ans_idx, "explanation": exp_text, "type": 1, "section": 1,
+                            "topic": topic, "subtopic": subtopic})
+        except Exception as e:
+            skipped.append((ci, f"parse error: {str(e)[:80]}"))
+        if progress_cb:
+            try:
+                progress_cb(ci, total)
+            except Exception:
+                pass
+    results = _group_by_topic_subtopic(post_process(results))
+    gc.collect()
+    return {"source": "All in One Exams", "results": results,
+            "total_cards_seen": total, "skipped": skipped}
+
+
 # ============================================================
 # MAIN PARSE FUNCTION (sync, run via asyncio.to_thread)
 # Returns dict: {"source": "Chorcha.net"|"Testmoz"|None, "results": [...]}
@@ -2165,6 +2320,11 @@ def parse_mhtml_to_mcqs(file_bytes: bytes, file_name: str, progress_cb=None) -> 
     if _tmz_new is not None and _tmz_new["results"]:
         return _tmz_new
 
+    # ALL IN ONE EXAMS (allin1exam.com, stu-q layout) — চেনা গেলে এখানেই শেষ
+    _aio = _parse_allin1exam(soup, img_map, progress_cb)
+    if _aio is not None and _aio["results"]:
+        return _aio
+
     # ============================================================
     # CHORCHA.NET
     # ============================================================
@@ -2374,11 +2534,22 @@ def results_to_csv_bytes(results: list) -> bytes:
     # union of all dict keys across rows, missing keys left blank).
     if not results:
         return "".encode("utf-8-sig")
+    # Topic/Subtopic গ্রুপিং: এক Topic-এর সব Subtopic একসাথে, তারপর পরের
+    # Topic — MHTML-এর random ক্রম CSV-তে আর থাকে না।
+    results = _group_by_topic_subtopic(results)
     fieldnames = []
     for row in results:
         for k in row.keys():
             if k not in fieldnames:
                 fieldnames.append(k)
+    # topic/subtopic column দুটো সবসময় শেষে থাকবে (যদি কোনো row-তে থাকে),
+    # আর প্রতি row-তেই ভরা থাকবে — change-only blank নয়, যাতে প্রতিটা MCQ-র
+    # নিজের ব্যাজ (স্যার + Topic) CSV-তে সরাসরি দেখা যায়। downstream
+    # _parse_csv_bytes-এও এটা ঠিকঠাক পড়ে: একই topic/subtopic-এর row-গুলো
+    # একই segment-এ থাকে।
+    for _col in ("topic", "subtopic"):
+        if any((row.get(_col) or "").strip() for row in results) and _col not in fieldnames:
+            fieldnames.append(_col)
     csv_buf = io.StringIO()
     writer = csv.DictWriter(csv_buf, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
