@@ -97,6 +97,10 @@ bijoy_pre_map ={
 }
 
 bijoy_to_unicode = {
+    "^": "্ব",  # bare ব-ফলা, used generically (e.g. শ^াস -> শ্বাস);
+                # specific consonant+^ combos pre-composed in bijoy_pre_map
+                # (e.g. 'Y^' -> ণ্ব) are substituted before this runs, so
+                # they take priority and are unaffected by this entry.
     "ø": "্ল", "ɐ": "র‌্য", "ʩ": "্র্য", "°": "ক্ক", "±": "ক্ট",
     "³": "ক্ত", "ʪ": "ক্ব", "ʮ": "স্ক্র", "µ": "ক্র",
     "ʯ": "ক্ল", "¶": "ক্ষ", "ÿ": "ক্ষ", "·": "ক্স",

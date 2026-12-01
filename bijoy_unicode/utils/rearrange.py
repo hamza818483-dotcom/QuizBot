@@ -168,6 +168,18 @@ def rearrange_bijoy_text(text: str) -> str:
             if segments[i - 1] in lists.bijoy_fola:
                 segments[i], segments[i - 2] = segments[i - 2], segments[i]
             segments[i], segments[i-1] = segments[i-1], segments[i]
+        # A post-kar (া ী ু ূ ৃ ৗ, i.e. a vowel sign typed AFTER its base
+        # consonant, both in raw Bijoy order and in final Unicode order)
+        # immediately followed by a fola (্ব/্য/্র) -- e.g. "kv^m" = শ + া
+        # + ^(্ব) + m -- must have the fola moved in front of the kar, since
+        # Unicode always orders [base][fola-halant-consonant][kar], not
+        # [base][kar][fola]. Without this swap the output keeps the kar
+        # before the fola (eg "শা্বস" instead of "শ্বাস"). Pre-kars already
+        # look ahead for a following fola above; post-kars never did.
+        elif segments[i] in lists.bijoy_post_kars and i < len(segments) - 1:
+            if segments[i + 1] in lists.bijoy_fola:
+                segments[i], segments[i + 1] = segments[i + 1], segments[i]
+                i += 1
 
         i += 1
 

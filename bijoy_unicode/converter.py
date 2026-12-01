@@ -2,6 +2,19 @@ import re
 from bijoy_unicode.maps import *
 from bijoy_unicode.utils.rearrange import rearrange_bijoy_text
 
+# Fix চন্দ্রবিন্দু (ঁ) ordering: Bijoy/SutonnyMJ types ঁ BEFORE a following
+# আ-কার/other post-kar (e.g. "nuv" -> "হঁা"), but correct Unicode Bangla
+# always puts the কার right after the base consonant with ঁ after that
+# (e.g. "হাঁ", not "হঁা"). This is intentionally a narrow, standalone regex
+# -- NOT the existing (buggy/unused) rearrange_unicode_text() helper, which
+# re-runs pre-kar repositioning on text that's already in correct Unicode
+# order and corrupts it (e.g. turns "কোন" into "কােন"). Swapping just a
+# bare "ঁ" + immediately-following post-kar pair has no such side effect.
+_CHANDRABINDU_KAR_SWAP = re.compile('ঁ([ািীুূৃেৈোৌৗ])')
+
+def _fix_chandrabindu_order(text: str) -> str:
+    return _CHANDRABINDU_KAR_SWAP.sub(r'\1ঁ', text)
+
 def convert_bijoy_to_unicode(text: str) -> str:
     """Converts Bijoy text to Unicode.
 
@@ -31,5 +44,7 @@ def convert_bijoy_to_unicode(text: str) -> str:
     # Convert to Unicode
     for bijoy_char, uni_char in bijoy_to_unicode.items():
         rearranged_bijoy_text = rearranged_bijoy_text.replace(bijoy_char, uni_char)
-        
+
+    rearranged_bijoy_text = _fix_chandrabindu_order(rearranged_bijoy_text)
+
     return rearranged_bijoy_text.strip()
