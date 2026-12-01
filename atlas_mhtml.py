@@ -3,11 +3,14 @@
 # ATLAS BOT - MHTML/HTML -> CSV Handler (ported from AtlasMasterBot)
 # Supports: Chorcha.net + Testmoz sources
 # Full LaTeX/math cleanup + imgbb image upload -> <img> tag embed
-# Output CSV schema: questions,option1..5,answer,explanation,type,section,topic,subtopic
+# Output CSV schema: questions,option1..5,answer,explanation,type,section
+#   Topic/Subtopic marker-row format (bot-এর _parse_csv_bytes যেভাবে পড়ে):
+#     Topic row    : শুধু questions-এ Topic name, বাকি সব column ফাঁকা
+#     Subtopic row : শুধু option1-এ Sir-এর নাম, বাকি সব column ফাঁকা
+#     MCQ row      : সাধারণ MCQ, topic/subtopic আলাদা column-এ থাকে না
 #   topic    : All-in-One Exams-এর শেষ badge (যেমন "রাসায়নিক দ্রব্য সংরক্ষণ")
 #   subtopic : "স্যার" যুক্ত badge-এর স্যার অংশ (যেমন "গুহ স্যার · অনুশীলনীর
-#              অতিরিক্ত প্রশ্ন" -> "গুহ স্যার"); প্রতি MCQ-র questions-এর
-#              শুরুতে ব্যাজ হিসেবেও থাকে: "[স্যার] [Topic]"
+#              অতিরিক্ত প্রশ্ন" -> "গুহ স্যার")
 # ============================================================
 import os
 import re
@@ -1426,6 +1429,47 @@ def _group_by_topic_subtopic(results: list) -> list:
     ))
 
 
+def _build_marker_rows(results: list) -> tuple:
+    """Topic/Subtopic marker-row CSV (bot-এর _build_pdfs_marker_row_csv-এর
+    একই format, _parse_csv_bytes যেভাবে পড়ে):
+      Topic row    : [Topic, "", "", "", "", "", "", "", "", ""]
+      Subtopic row : ["", Sir, "", "", "", "", "", "", "", ""]
+      MCQ row      : [question, opt1..4, "", answer, explanation, "1", "1"]
+    10 column, কোনো topic/subtopic column নেই। এক (topic, subtopic) জোড়া
+    ঠিক একবারই marker পায়, তার সব MCQ পরপর থাকে। topic/subtopic না
+    থাকলে (None, None) ফেরত দেয় — তখন caller আগের মতো union-CSV লেখে।"""
+    if not any((r.get("topic") or "").strip() or (r.get("subtopic") or "").strip()
+               for r in results):
+        return None, None
+    fieldnames = ["questions", "option1", "option2", "option3", "option4",
+                  "option5", "answer", "explanation", "type", "section"]
+    grouped = _group_by_topic_subtopic(results)
+    topics, subs_by_topic = [], {}
+    for r in grouped:
+        t, s = r.get("topic") or "", r.get("subtopic") or ""
+        if t not in subs_by_topic:
+            subs_by_topic[t] = []
+            topics.append(t)
+        if s not in subs_by_topic[t]:
+            subs_by_topic[t].append(s)
+    by_pair = {}
+    for r in grouped:
+        by_pair.setdefault((r.get("topic") or "", r.get("subtopic") or ""), []).append(r)
+    rows = []
+    for t in topics:
+        if t:
+            rows.append([t, "", "", "", "", "", "", "", "", ""])
+        for s in subs_by_topic[t]:
+            if s:
+                rows.append(["", s, "", "", "", "", "", "", "", ""])
+            for r in by_pair.get((t, s), []):
+                rows.append([r.get("questions", ""), r.get("option1", ""), r.get("option2", ""),
+                             r.get("option3", ""), r.get("option4", ""), r.get("option5", ""),
+                             r.get("answer", ""), r.get("explanation", ""),
+                             r.get("type", 1), r.get("section", 1)])
+    return fieldnames, rows
+
+
 def _allin1_split_badges(badges: list) -> tuple:
     """All-in-One Exams badge থেকে (topic, subtopic) বের করো।
     Site-এ প্রতি card-এ badge থাকে, যেমন:
@@ -1529,15 +1573,6 @@ def _parse_allin1exam(soup, img_map, progress_cb=None):
             exp_el = card.select_one('.stu-explain')
             exp_text = format_content(exp_el, img_map).strip() if exp_el else ""
             exp_text = re.sub(r'^\s*ব্যাখ্যা\s*', '', exp_text)
-
-            # প্রতি MCQ-তে ব্যাজ: আগে Subtopic (স্যার), তার ডানে Topic।
-            badge_parts = []
-            if subtopic:
-                badge_parts.append(f"[{subtopic}]")
-            if topic:
-                badge_parts.append(f"[{topic}]")
-            if badge_parts:
-                q_text = " ".join(badge_parts) + "\n" + q_text
 
             results.append({"questions": q_text, "option1": options[0], "option2": options[1],
                             "option3": options[2], "option4": options[3], "option5": "",
@@ -2534,6 +2569,16 @@ def results_to_csv_bytes(results: list) -> bytes:
     # union of all dict keys across rows, missing keys left blank).
     if not results:
         return "".encode("utf-8-sig")
+    # Topic/Subtopic থাকলে marker-row format: Topic row (শুধু questions),
+    # Subtopic row (শুধু option1), তারপর MCQ row — কোনো topic/subtopic
+    # column নেই, প্রতিটা row-তে ভরা থাকে না।
+    _marker_fields, _marker_rows = _build_marker_rows(results)
+    if _marker_fields is not None:
+        csv_buf = io.StringIO()
+        writer = csv.writer(csv_buf)
+        writer.writerow(_marker_fields)
+        writer.writerows(_marker_rows)
+        return csv_buf.getvalue().encode("utf-8-sig")
     # Topic/Subtopic গ্রুপিং: এক Topic-এর সব Subtopic একসাথে, তারপর পরের
     # Topic — MHTML-এর random ক্রম CSV-তে আর থাকে না।
     results = _group_by_topic_subtopic(results)
@@ -2542,14 +2587,6 @@ def results_to_csv_bytes(results: list) -> bytes:
         for k in row.keys():
             if k not in fieldnames:
                 fieldnames.append(k)
-    # topic/subtopic column দুটো সবসময় শেষে থাকবে (যদি কোনো row-তে থাকে),
-    # আর প্রতি row-তেই ভরা থাকবে — change-only blank নয়, যাতে প্রতিটা MCQ-র
-    # নিজের ব্যাজ (স্যার + Topic) CSV-তে সরাসরি দেখা যায়। downstream
-    # _parse_csv_bytes-এও এটা ঠিকঠাক পড়ে: একই topic/subtopic-এর row-গুলো
-    # একই segment-এ থাকে।
-    for _col in ("topic", "subtopic"):
-        if any((row.get(_col) or "").strip() for row in results) and _col not in fieldnames:
-            fieldnames.append(_col)
     csv_buf = io.StringIO()
     writer = csv.DictWriter(csv_buf, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
@@ -2569,12 +2606,19 @@ def results_to_xlsx_bytes(results: list) -> bytes:
         wb.save(buf)
         return buf.getvalue()
 
-    # Match results_to_csv_bytes() exactly: union of keys in first-seen order.
-    fieldnames = []
-    for row in results:
-        for key in row.keys():
-            if key not in fieldnames:
-                fieldnames.append(key)
+    # Match results_to_csv_bytes() exactly: marker-row format when topic/
+    # subtopic present, otherwise union of keys in first-seen order.
+    _marker_fields, _marker_rows = _build_marker_rows(results)
+    if _marker_fields is not None:
+        fieldnames = _marker_fields
+        xlsx_rows = _marker_rows
+    else:
+        fieldnames = []
+        for row in results:
+            for key in row.keys():
+                if key not in fieldnames:
+                    fieldnames.append(key)
+        xlsx_rows = [[row.get(key, "") for key in fieldnames] for row in results]
 
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
@@ -2584,8 +2628,8 @@ def results_to_xlsx_bytes(results: list) -> bytes:
     ws = wb.active
     ws.title = "Questions"
     ws.append(fieldnames)
-    for row in results:
-        ws.append([row.get(key, "") for key in fieldnames])
+    for row in xlsx_rows:
+        ws.append(row)
 
     # Readable header; column names/order and data remain unchanged.
     for cell in ws[1]:
@@ -2595,7 +2639,7 @@ def results_to_xlsx_bytes(results: list) -> bytes:
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions
     for col_idx, key in enumerate(fieldnames, 1):
-        max_len = min(max(len(str(key)), *(len(str(row.get(key, "") or "")) for row in results)), 60)
+        max_len = min(max(len(str(key)), *(len(str(r[col_idx - 1]) if col_idx - 1 < len(r) else "") for r in xlsx_rows)), 60)
         ws.column_dimensions[get_column_letter(col_idx)].width = max(12, min(max_len + 2, 60))
     for row in ws.iter_rows(min_row=2):
         for cell in row:
