@@ -875,16 +875,16 @@ def _format_content_inner(element, img_map):
     # making the question unanswerable from the extracted text alone (e.g.
     # "I am...collecting material for my story. The underlined word is
     # a/an-" with no way to tell which word was underlined). Mark it with a
-    # bracket tag, [u]word[/u] -- readable in a CSV cell, survives
+    # bold-asterisk tag, **word** -- readable in a CSV cell, survives
     # get_text() flattening, needs no separate column, and (unlike a
     # double-underscore marker) contains no underscore character, so it
     # can't be misread by aggressive_clean()'s bare "_word" subscript-
     # rebuild regex downstream (that regex turns a literal leading
     # underscore into broken LaTeX, e.g. "_word" -> "$_{word}$").
     for u_tag in element.find_all('u'):
-        u_tag.replace_with('[u]' + u_tag.get_text() + '[/u]')
+        u_tag.replace_with('**' + u_tag.get_text() + '**')
     for u_span in element.find_all('span', style=lambda s: s and 'underline' in s.replace(' ', '').lower()):
-        u_span.replace_with('[u]' + u_span.get_text() + '[/u]')
+        u_span.replace_with('**' + u_span.get_text() + '**')
 
     for hidden in element.find_all(['annotation', 'script', 'mjx-assistive-mathml']):
         hidden.decompose()
