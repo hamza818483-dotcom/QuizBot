@@ -2467,17 +2467,23 @@ async def lms_send_channel_active_by_exam(exam_id: str):
     return JSONResponse({"ok": True, "job_id": None})
 
 
-async def _run_lms_pagewise_send_job(job_id: str, channel_id: str, thread_id: int, pages: list, book_title: str = ""):
+async def _run_lms_pagewise_send_job(job_id: str, channel_id: str, thread_id: int, pages: list, book_title: str = "", website_url: str = ""):
     """pages: [{"page_number": int, "image_url": str, "mcqs": [{question,
     options[4], answer, explanation}, ...]}, ...], sent in list order.
 
-    Per page: the page image is sent DIRECTLY by its R2 URL (LMS mulboi
-    already has pre-rendered page_image_urls -- no local PDF render/bytes
-    needed, unlike the /pdf autosend flow). That image's message_id is then
-    used as reply_to_message_id for every poll of that page -- same
-    image-then-reply-polls pattern as the PDF autosend job (see
-    _run_autosend_pdf-style loop ~L21975/22007 above): one retry-guaranteed
-    photo send, then each MCQ as a quiz poll replying to it.
+    Per page (same order as QuizBot's own /pdf autosend flow in
+    process_pdfs_pages):
+      1. the page image is sent DIRECTLY by its R2 URL (LMS mulboi
+         already has pre-rendered page_image_urls -- no local PDF render/bytes
+         needed) with caption; that image's message_id is the reply target.
+      2. each MCQ goes as a quiz poll replying to that page image.
+      3. an end message replies to the same page image: the page's MCQs as a
+         Style1 PDF (sendDocument) with caption + an inline "Website" button
+         (editMessageReplyMarkup, same as autosend); if the PDF build/send
+         fails, the same caption + button go as a plain text message instead.
+    After all pages: one summary message (per-page first-poll links, total
+    MCQ) replies to the FIRST page image and is pinned with
+    _lms_pin_main_post -- same as the other LMS send flows.
 
     Deliberately a separate job function + route from
     /api/lms-send-channel (exam/topic-wise batches) because the input shape
@@ -2501,6 +2507,10 @@ async def _run_lms_pagewise_send_job(job_id: str, channel_id: str, thread_id: in
             auto_thread_id = await _create_forum_topic(channel_id, book_title or "Mulboi Pagewise")
             if auto_thread_id:
                 thread_id = auto_thread_id
+
+        first_image_msg_id = None
+        summary_pages = []
+        site_url = (website_url or "").strip() or "https://atlascourses.com"
 
         for page in pages:
             if job.get("cancel_requested"):
@@ -2527,9 +2537,12 @@ async def _run_lms_pagewise_send_job(job_id: str, channel_id: str, thread_id: in
                     await asyncio.sleep(2)
                 if photo_r.get("ok"):
                     image_msg_id = photo_r["result"]["message_id"]
+                    if first_image_msg_id is None:
+                        first_image_msg_id = image_msg_id
                 else:
                     logger.warning(f"[LMS-Pagewise] page {page_num}: image send gave up, polls will go without reply target")
 
+            first_poll_link = ""
             for i, mcq in enumerate(mcqs):
                 if job.get("cancel_requested"):
                     break
@@ -2549,12 +2562,134 @@ async def _run_lms_pagewise_send_job(job_id: str, channel_id: str, thread_id: in
                     await asyncio.sleep(2)
                 if poll_r.get("ok"):
                     job["sent_total"] = job.get("sent_total", 0) + 1
+                    if i == 0:
+                        try:
+                            _mid = poll_r["result"]["message_id"]
+                            if str(channel_id).startswith("-100"):
+                                first_poll_link = f"https://t.me/c/{str(channel_id)[4:]}/{_mid}"
+                            else:
+                                first_poll_link = f"https://t.me/{str(channel_id).lstrip('@')}/{_mid}"
+                        except Exception:
+                            first_poll_link = ""
                 # Telegram allows ~1 message/sec to the same chat.
                 await asyncio.sleep(1.1)
+
+            # Step 3 -- end message for this page (same as autosend): the
+            # page's MCQs as a Style1 PDF + inline Website button, replying
+            # to the page image. Falls back to a plain text message with the
+            # same caption + button if the PDF cannot be built/sent.
+            if mcqs:
+                _end_sep = "▬▬▬▬▬▬▬▬▬▬"
+                _topic_label = book_title or "Mulboi Pagewise"
+                end_caption = (f"🚀Topic: {_topic_label}\n{_end_sep}\n🌟Page No: {page_num}\n"
+                               f"{_end_sep}\n✅MCQ: {len(mcqs)}\n{_end_sep}\n🔗First Poll Link:\n"
+                               f"{first_poll_link or '(লিংক পাওয়া যায়নি)'}")
+                end_kb = {"inline_keyboard": [[{"text": "🌐 Website", "url": site_url}]]}
+                _end_pdf_bytes = None
+                try:
+                    _end_pdf_bytes = await _generate_style1_pdf_guaranteed(
+                        mcqs, f"{_topic_label} — Page {page_num}", chat_id=0
+                    )
+                except Exception as _pdf_e:
+                    logger.warning(f"[LMS-Pagewise] Page {page_num} inline PDF build failed: {_pdf_e}")
+                end_r = {"ok": False}
+                if _end_pdf_bytes:
+                    safe_ptitle = re.sub(r"[^\w\u0980-\u09FF\-]+", "_", _topic_label)[:50] or "ATLAS_Sheet"
+                    for _end_attempt in range(3):
+                        end_r = await send_document(
+                            channel_id, _end_pdf_bytes, f"{safe_ptitle}_Page{page_num}.pdf",
+                            caption=end_caption,
+                            message_thread_id=thread_id,
+                            reply_to_message_id=image_msg_id,
+                        )
+                        if end_r.get("ok"):
+                            break
+                        _end_err = (end_r.get("description") or end_r.get("error") or "")
+                        if "message to be replied not found" in _end_err.lower():
+                            logger.warning(f"[LMS-Pagewise] Page {page_num}: reply target message gone, retrying WITHOUT reply_to_message_id")
+                            end_r = await send_document(
+                                channel_id, _end_pdf_bytes, f"{safe_ptitle}_Page{page_num}.pdf",
+                                caption=end_caption,
+                                message_thread_id=thread_id,
+                            )
+                            if end_r.get("ok"):
+                                break
+                        logger.warning(f"[LMS-Pagewise] Page {page_num} end-doc attempt {_end_attempt+1} failed, retrying...")
+                        await asyncio.sleep(2)
+                    if end_r.get("ok"):
+                        _end_msg_id = end_r.get("result", {}).get("message_id")
+                        if _end_msg_id:
+                            try:
+                                await tg_post("editMessageReplyMarkup", {
+                                    "chat_id": channel_id, "message_id": _end_msg_id,
+                                    "reply_markup": end_kb,
+                                })
+                            except Exception as e:
+                                logger.warning(f"[LMS-Pagewise] Page {page_num} button attach failed: {e}")
+                if not end_r.get("ok"):
+                    end_data = {
+                        "chat_id": channel_id,
+                        "text": end_caption,
+                        "reply_markup": end_kb,
+                        "reply_to_message_id": image_msg_id,
+                    }
+                    if thread_id:
+                        end_data["message_thread_id"] = thread_id
+                    for _end_attempt in range(3):
+                        end_r = await tg_post("sendMessage", end_data)
+                        if end_r.get("ok"):
+                            break
+                        _end_err = (end_r.get("description") or end_r.get("error") or "")
+                        if "message to be replied not found" in _end_err.lower() and "reply_to_message_id" in end_data:
+                            logger.warning(f"[LMS-Pagewise] Page {page_num}: reply target message gone, retrying WITHOUT reply_to_message_id")
+                            end_data = {k: v for k, v in end_data.items() if k != "reply_to_message_id"}
+                            continue
+                        logger.warning(f"[LMS-Pagewise] Page {page_num} end-text attempt {_end_attempt+1} failed, retrying...")
+                        await asyncio.sleep(2)
+                if not end_r.get("ok"):
+                    logger.error(f"[LMS-Pagewise] Page {page_num} end message FINAL FAIL: {end_r.get('description') or end_r.get('error') or 'unknown'}")
+
+            summary_pages.append({
+                "page": page_num,
+                "mcq_count": len(mcqs),
+                "first_poll": first_poll_link or "(লিংক পাওয়া যায়নি)",
+            })
 
             job["batches_done"] = job.get("batches_done", 0) + 1
             job["pct"] = int(job["batches_done"] * 100 / job.get("batches_total", 1))
             asyncio.create_task(_lms_job_db_write(job_id, job))
+
+        # Step 5 -- final summary (per-page first-poll links) replies to the
+        # FIRST page image and is pinned, same as the other LMS send flows.
+        if summary_pages:
+            total_mcq_sum = sum(p["mcq_count"] for p in summary_pages)
+            _topic_label = book_title or "Mulboi Pagewise"
+            summary = (f"🟥ATLAS Mulboi Pagewise\n━━━━━━━━━━\n📖বই: {_topic_label}\n"
+                       f"━━━━━━━━━━\n🚀Total MCQ: {total_mcq_sum}\n\n<blockquote>")
+            _page_lines = [f"🌟Page-{p['page']} ({p['mcq_count']} MCQ):\n{p['first_poll']}" for p in summary_pages]
+            summary += "\n\n".join(_page_lines)
+            summary += "</blockquote>"
+            if job.get("cancel_requested"):
+                summary = "🛑 কাজ বাতিল করা হয়েছে — যতটুকু হয়েছে তার ফলাফল:\n\n" + summary
+            summary += "\n\n<blockquote>🔗Website: Atlascourses.com</blockquote>"
+            summary_data = {"chat_id": channel_id, "text": summary, "parse_mode": "HTML", "disable_web_page_preview": True}
+            if thread_id:
+                summary_data["message_thread_id"] = thread_id
+            if first_image_msg_id:
+                summary_data["reply_to_message_id"] = first_image_msg_id
+            sum_r = await tg_post("sendMessage", summary_data)
+            if not sum_r.get("ok") and "reply_to_message_id" in summary_data:
+                _sd = (sum_r.get("description") or "").lower()
+                if "message to be replied not found" in _sd:
+                    summary_data = {k: v for k, v in summary_data.items() if k != "reply_to_message_id"}
+                    sum_r = await tg_post("sendMessage", summary_data)
+            if sum_r.get("ok"):
+                sum_msg_id = sum_r["result"]["message_id"]
+                _pin_ok, _pin_desc = await _lms_pin_main_post(channel_id, sum_msg_id)
+                if not _pin_ok:
+                    logger.warning(f"[LMS-Pagewise] summary pin failed: {_pin_desc}")
+            else:
+                logger.warning(f"[LMS-Pagewise] summary send failed: {sum_r.get('description')}")
 
         job["status"] = "cancelled" if job.get("cancel_requested") else "done"
         job["pct"] = 100
@@ -2572,7 +2707,7 @@ async def lms_send_channel_pagewise(request: Request):
     LMS mulboi (pagewise) admin panel 'Telegram-e pathao' button hit korle
     ekhane ashe (via supabase/functions/quizbot-proxy, needs this path
     added to its ALLOWED_PATHS). Body: {
-      secret, channel_id, thread_id?, book_title?,
+      secret, channel_id, thread_id?, book_title?, website_url?,
       pages: [{ page_number, image_url, mcqs: [{question, options[4],
       answer, explanation}] }, ...]
     }
@@ -2593,6 +2728,7 @@ async def lms_send_channel_pagewise(request: Request):
     thread_id = int(thread_id) if thread_id else None
     pages = data.get("pages") or []
     book_title = str(data.get("book_title") or "").strip()
+    website_url = str(data.get("website_url") or "").strip()
 
     if not channel_id:
         return JSONResponse({"error": "channel_id is required"}, status_code=400)
@@ -2608,7 +2744,7 @@ async def lms_send_channel_pagewise(request: Request):
         "started_at": time.time(), "topics_done": [],
     }
     asyncio.create_task(_lms_job_db_write(job_id, LMS_SEND_JOBS[job_id]))
-    _spawn_task(_run_lms_pagewise_send_job(job_id, channel_id, thread_id, pages, book_title))
+    _spawn_task(_run_lms_pagewise_send_job(job_id, channel_id, thread_id, pages, book_title, website_url))
     return JSONResponse({"ok": True, "job_id": job_id})
 
 
