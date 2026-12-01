@@ -604,8 +604,14 @@ def aggressive_clean(text):
     # eating the next term's base letter too. Real negative-subscript
     # cases are rare and already handled via the braced/paren form
     # (_{-1}), so bare form is restricted to plain alnum only.
-    text = re.sub(r'_([0-9a-zA-Z]+)', _sub_repl, text)
-    text = re.sub(r'\^([0-9a-zA-Z]+)', _sup_repl, text)
+    # Require an immediately-preceding alnum (the subscripted variable/base,
+    # e.g. "x_1", "CO_2") so this doesn't fire on an ordinary English
+    # fill-in-the-blank underscore run with no math base before it
+    # (e.g. "makes us ____very hard" -- a blank line, not a subscript).
+    # A run of 2+ underscores is always a blank line, never LaTeX subscript
+    # notation, so it's excluded regardless of what precedes it.
+    text = re.sub(r'(?<=[0-9a-zA-Z])_(?!_)([0-9a-zA-Z]+)', _sub_repl, text)
+    text = re.sub(r'(?<=[0-9a-zA-Z])\^(?!\^)([0-9a-zA-Z]+)', _sup_repl, text)
 
     # Protect the $^{...}$ / $_{...}$ LaTeX fallback just created above from
     # this function's own later brace-stripping and backslash-command
