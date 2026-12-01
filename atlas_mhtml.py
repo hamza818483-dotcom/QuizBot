@@ -937,9 +937,28 @@ def _format_content_inner(element, img_map):
             continue
         contents = mfrac.find_all(recursive=False)
         if len(contents) == 2:
-            num = contents[0].get_text(strip=True)
-            den = contents[1].get_text(strip=True)
-            mfrac.replace_with(f"{num}/{den}")
+            # get_text(strip=True) strips each individual text fragment
+            # before joining them, so a real inter-word space that's its
+            # own fragment (e.g. <mtext> </mtext> between <mi>o</mi> and
+            # <mi>r</mi> in "to review") gets reduced to "" and the words
+            # glue together ("toreview"). Pull text WITHOUT per-fragment
+            # stripping, then collapse any run of whitespace to one space
+            # and trim the ends -- this keeps real inter-word spaces while
+            # still cleaning up incidental leading/trailing/double spaces.
+            num = " ".join(contents[0].get_text().split())
+            den = " ".join(contents[1].get_text().split())
+            # Error-identification questions encode each underlined
+            # option this way: numerator = the phrase, denominator = its
+            # option letter (a/b/c/d). Recognize that shape (single-char
+            # alphabetic denominator) and render it as the phrase marked
+            # with ** plus the option letter in parens, matching how a
+            # real underline is marked elsewhere in this function --
+            # e.g. "to review"/"a" -> "**to review**(a)" -- instead of
+            # the generic numeric-fraction "num/den" fallback.
+            if re.fullmatch(r'[A-Za-z]', den):
+                mfrac.replace_with(f"**{num}**({den})")
+            else:
+                mfrac.replace_with(f"{num}/{den}")
 
     # <msubsup> (base with BOTH a subscript AND superscript at once, e.g.
     # R with sub 1 and sup 2 -- MathML: <msubsup><mi>R</mi><mn>1</mn><mn>2</mn></msubsup>)
