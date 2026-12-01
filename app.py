@@ -1192,6 +1192,10 @@ SMS_RELAY_SECRET = os.environ.get("SMS_RELAY_SECRET", "")
 # can never race to read/approve the same pending payment_requests row.
 SMS_RELAY_LOCK = asyncio.Lock()
 LMS_SEND_JOBS = {}  # job_id -> {"status", "pct", "sent_total", "total", "batches_done", "batches_total", "error"}
+# pagewise AI-generate live progress DM — one editable owner message per pdf_id
+# so the admin's Telegram DM shows page/%/ETA/MCQ-count while generating in the
+# LMS AI tab, instead of one new message per page tick.
+PAGEWISE_GEN_DM = {}  # pdf_id (str) -> {"id": message_id}
 # 2026-10-27: LMS_SEND_JOBS used to be purely in-memory, so a Render
 # restart/redeploy mid-send wiped all job state -- the LMS frontend's
 # subsequent /status/{job_id} poll got a 404, and if the restart happened
@@ -2746,6 +2750,74 @@ async def lms_send_channel_pagewise(request: Request):
     asyncio.create_task(_lms_job_db_write(job_id, LMS_SEND_JOBS[job_id]))
     _spawn_task(_run_lms_pagewise_send_job(job_id, channel_id, thread_id, pages, book_title, website_url))
     return JSONResponse({"ok": True, "job_id": job_id})
+
+
+@app.post("/api/pagewise-progress-dm")
+async def pagewise_progress_dm(request: Request):
+    """
+    LMS PagewiseMCQ.tsx's AI tab calls this on every page tick during
+    generateWithAi() (Range/Continuous modes) so the owner's Telegram DM
+    shows live page/%/MCQ-count/ETA — one message, edited in place per
+    pdf_id, not a new message per page. Body: {
+      secret, pdf_id, book_title?, page, total_pages, mcq_so_far,
+      eta_seconds?, done? (true on the final call -> closes out the
+      message instead of leaving "চলছে"), stopped? (true if the admin
+      hit "থামাও" mid-run), error?
+    }
+    No job queue needed here (unlike /api/lms-send-channel-pagewise) --
+    the LMS client itself drives the page loop and simply pings this
+    endpoint with where it's at.
+    """
+    if not LMS_API_SECRET:
+        logger.warning("[PagewiseProgressDM] SECURITY: LMS_API_SECRET not set -- endpoint accepting unauthenticated requests!")
+    data = await request.json()
+    if LMS_API_SECRET and data.get("secret") != LMS_API_SECRET:
+        return JSONResponse({"error": "unauthorized"}, status_code=403)
+
+    pdf_id = str(data.get("pdf_id") or "").strip()
+    if not pdf_id:
+        return JSONResponse({"error": "pdf_id is required"}, status_code=400)
+
+    book_title = str(data.get("book_title") or "").strip()
+    page = int(data.get("page") or 0)
+    total_pages = int(data.get("total_pages") or 0)
+    mcq_so_far = int(data.get("mcq_so_far") or 0)
+    eta_seconds = data.get("eta_seconds")
+    done = bool(data.get("done"))
+    stopped = bool(data.get("stopped"))
+    error = str(data.get("error") or "").strip()
+
+    pct = int(page * 100 / total_pages) if total_pages else 0
+    eta_line = ""
+    if eta_seconds is not None and not done and not stopped and not error:
+        eta_seconds = int(eta_seconds)
+        if eta_seconds >= 60:
+            eta_line = f"\n⏱️ বাকি সময়: {eta_seconds // 60} মিনিট {eta_seconds % 60} সেকেন্ড"
+        else:
+            eta_line = f"\n⏱️ বাকি সময়: {eta_seconds} সেকেন্ড"
+
+    if error:
+        status_line = f"❌ ত্রুটি (পেইজ {page}): {error}"
+    elif stopped:
+        status_line = "🛑 থামানো হয়েছে"
+    elif done:
+        status_line = "✅ সম্পন্ন"
+    else:
+        status_line = f"⏳ চলছে — পেইজ {page}/{total_pages} ({pct}%)"
+
+    text = (
+        f"🤖 AI MCQ জেনারেশন — {book_title or f'PDF #{pdf_id}'}\n"
+        f"{status_line}\n"
+        f"📄 পেইজ: {page}/{total_pages}\n"
+        f"🧮 মোট MCQ: {mcq_so_far}"
+        f"{eta_line}"
+    )
+
+    box = PAGEWISE_GEN_DM.setdefault(pdf_id, {})
+    await notify_owner_edit(text, box)
+    if done or stopped or error:
+        PAGEWISE_GEN_DM.pop(pdf_id, None)
+    return JSONResponse({"ok": True})
 
 
 @app.post("/api/book-topic-mcqs")
