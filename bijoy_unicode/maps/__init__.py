@@ -340,6 +340,12 @@ bijoy_to_unicode = {
     'Ð': 'ণ্ড',   # ণ্ড conjunct
     '‚': 'ূ',     # ূ matra after a ভ/ক/চ-type base consonant
     '¬': '্ল',    # leftover ল-fola (্ল) after ক in a স্ক্ল-type run
+    '¥': '্ম',    # bare ম-fola glyph slot (e.g. hÿ¥v -> যক্ষ্মা, ক্ষ+্ম+া);
+                   # was completely unmapped, leaving a literal "¥" in output
+                   # (e.g. "যক্ষ¥া")
+    '¦': '্ব',    # third bare ব-ফলা glyph slot, distinct from ^ and Ÿ above
+                   # (e.g. R¦‡i -> জ্বরে, জ+্ব+ের); was completely unmapped,
+                   # leaving a literal "¦" in output (e.g. "জ¦রে")
 }
 
 # Every CP1252 high byte (0x80-0x9F Windows-specific + 0xA0-0xFF Latin-1
