@@ -101,6 +101,17 @@ bijoy_to_unicode = {
                 # specific consonant+^ combos pre-composed in bijoy_pre_map
                 # (e.g. 'Y^' -> ণ্ব) are substituted before this runs, so
                 # they take priority and are unaffected by this entry.
+    "Ÿ": "্ব",  # second bare ব-ফলা glyph slot SutonnyMJ uses for the same
+                # sound (e.g. wRnŸv -> জিহ্বা); was completely unmapped,
+                # leaving a literal "Ÿ" in the output (e.g. "জিহŸা").
+    "¯": "স্",  # "half-স" -- স with its own built-in হসন্ত, used as the
+                # first half of a স-initial conjunct cluster (e.g. ¯Íi ->
+                # স্তর, ¯’ -> স্থ as in অবস্থা). Was completely unmapped,
+                # leaving a literal "¯" in the output.
+    "Í": "ত",  # the ত glyph slot used right after ¯ above (e.g. ¯Íi ->
+                # স্তর, g¯ÍK -> মস্তক). Was completely unmapped.
+    "’": "থ",  # the থ glyph slot used right after ¯ above (e.g. ¯’ -> স্থ,
+                # as in অবস্থা, উপস্থিত, পাকস্থলী). Was completely unmapped.
     "ø": "্ল", "ɐ": "র‌্য", "ʩ": "্র্য", "°": "ক্ক", "±": "ক্ট",
     "³": "ক্ত", "ʪ": "ক্ব", "ʮ": "স্ক্র", "µ": "ক্র",
     "ʯ": "ক্ল", "¶": "ক্ষ", "ÿ": "ক্ষ", "·": "ক্স",

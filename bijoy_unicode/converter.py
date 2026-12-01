@@ -15,6 +15,19 @@ _CHANDRABINDU_KAR_SWAP = re.compile('ঁ([ািীুূৃেৈোৌৗ])')
 def _fix_chandrabindu_order(text: str) -> str:
     return _CHANDRABINDU_KAR_SWAP.sub(r'\1ঁ', text)
 
+# "¯" ("half-স", i.e. স with its OWN built-in হসন্ত, used to start a
+# স-initial conjunct like স্ত/স্থ -- see its entry in maps/__init__.py)
+# already supplies the হসন্ত needed before a following fola (্র/্য/্ব).
+# When a fola immediately follows, that fola's own leading হসন্ত is
+# redundant and must be dropped, or the two combine into a double-হসন্ত
+# (e.g. ¯ + ª(্র) -> "স্" + "্র" = "স্্র" instead of the correct "স্র",
+# as in স্রোত). This is safe to fix generically after conversion: a
+# genuine double-হসন্ত never occurs validly in Bangla.
+_DOUBLE_HASANTA = re.compile('্্')
+
+def _fix_double_hasanta(text: str) -> str:
+    return _DOUBLE_HASANTA.sub('্', text)
+
 def convert_bijoy_to_unicode(text: str) -> str:
     """Converts Bijoy text to Unicode.
 
@@ -46,5 +59,6 @@ def convert_bijoy_to_unicode(text: str) -> str:
         rearranged_bijoy_text = rearranged_bijoy_text.replace(bijoy_char, uni_char)
 
     rearranged_bijoy_text = _fix_chandrabindu_order(rearranged_bijoy_text)
+    rearranged_bijoy_text = _fix_double_hasanta(rearranged_bijoy_text)
 
     return rearranged_bijoy_text.strip()
