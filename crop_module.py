@@ -4,19 +4,30 @@
 #        /crop T B L R    -> custom margins in %, e.g. /crop 14 14.4 12.3 12.1
 import asyncio
 import logging
+import os
+import time
 
 import fitz  # PyMuPDF
 
-from core import send_msg, send_document, download_tg_file
+from core import send_msg, send_document, download_tg_file, download_large_file_to_disk
 
 logger = logging.getLogger("quizbot.crop")
 
 # Default % margins (top, bottom, left, right) measured from the sample page.
 DEFAULT_MARGINS = (14.0, 14.4, 12.3, 12.1)
 
+# RAM-safety: files above this go straight to disk (pyrogram download +
+# PyMuPDF opens the path, never loading the whole thing into RAM) -- same
+# OOM class /cut and /dwm already guard against on Render's 512MB RAM.
+DISK_PATH_THRESHOLD = 35 * 1024 * 1024  # ~35MB
 
-def crop_pdf_bytes(data: bytes, t: float, b: float, l: float, r: float) -> bytes:
-    doc = fitz.open(stream=data, filetype="pdf")
+
+def crop_pdf_bytes(data, t: float, b: float, l: float, r: float) -> bytes:
+    """data: bytes, or a disk path (str) for large files."""
+    if isinstance(data, (bytes, bytearray)):
+        doc = fitz.open(stream=data, filetype="pdf")
+    else:
+        doc = fitz.open(data)
     try:
         for page in doc:
             pr = page.rect  # rotation-aware visible rect
@@ -61,13 +72,34 @@ async def handle_crop_command(msg: dict):
         await send_msg(chat_id, f"❌ {e}")
         return
     await send_msg(chat_id, "✂️ Crop হচ্ছে...")
+    file_size = doc.get("file_size", 0)
+    use_disk = file_size and file_size > DISK_PATH_THRESHOLD
+    disk_path = None
     try:
-        data = await download_tg_file(
-            doc["file_id"], chat_id=chat_id, message_id=reply["message_id"])
+        if use_disk:
+            disk_path = f"/tmp/cropsrc_{chat_id}_{int(time.time()*1000)}.pdf"
+            result_path = await download_large_file_to_disk(
+                chat_id, reply["message_id"], disk_path)
+            if not result_path:
+                # disk path unavailable -- fall back to in-memory (works for
+                # anything the Bot API itself allows, i.e. <=50MB; above
+                # that download_tg_file fails honestly on its own).
+                logger.warning("[Crop] disk download unavailable, falling back to in-memory")
+                data = await download_tg_file(
+                    doc["file_id"], chat_id=chat_id, message_id=reply["message_id"])
+                disk_path = None
+            else:
+                data = disk_path
+        else:
+            data = await download_tg_file(
+                doc["file_id"], chat_id=chat_id, message_id=reply["message_id"])
+
         out = await asyncio.to_thread(crop_pdf_bytes, data, t, b, l, r)
         name = (doc.get("file_name") or "file.pdf")
         if name.lower().endswith(".pdf"):
             name = name[:-4]
+        # send_document already handles >50MB output internally (userbot
+        # fallback) -- no manual relay-group branching needed here.
         await send_document(
             chat_id, out, f"{name}_cropped.pdf",
             caption=f"✅ Cropped\nT {t}% · B {b}% · L {l}% · R {r}%",
@@ -75,3 +107,9 @@ async def handle_crop_command(msg: dict):
     except Exception as e:
         logger.exception("crop failed")
         await send_msg(chat_id, f"❌ Crop ব্যর্থ: {e}")
+    finally:
+        if disk_path:
+            try:
+                os.remove(disk_path)
+            except Exception:
+                pass
