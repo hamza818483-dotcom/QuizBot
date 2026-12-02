@@ -41836,8 +41836,14 @@ async def handle_message(msg: dict):
             # still get auto-detected instead of silently ignored.
             try:
                 _peek = await download_tg_file(_doc["file_id"])
-                _head = _peek[:512].lower()
-                if b"mime-version:" in _head or b"content-type: multipart/related" in _head:
+                # 4KB window, not 512B: a saved page's folded Subject: line
+                # can push "MIME-Version:" past byte 1000 (real All-in-One
+                # file: MIME-Version at byte 1051), so a 512-byte peek
+                # silently missed extensionless .mhtml files entirely.
+                _head = _peek[:4096].lower()
+                if (b"mime-version:" in _head
+                        or b"content-type: multipart/related" in _head
+                        or b"snapshot-content-location:" in _head):
                     _is_html_like = True
                     _fixed_ext = ".mhtml"
                 elif b"<html" in _head or b"<!doctype" in _head:

@@ -2241,6 +2241,28 @@ def _parse_testmoz_new(soup, img_map, progress_cb=None):
             "total_cards_seen": total, "skipped": skipped}
 
 
+def _looks_like_mhtml(file_bytes: bytes, file_name: str) -> bool:
+    """Extension-independent MHTML check.
+
+    Browser-saved .mhtml files often arrive with no extension at all
+    (Telegram strips it, or the user renames the file), so the filename
+    alone can't decide. Sniff the content instead: a real MHTML file is
+    a MIME multipart/related message — "MIME-Version:" + "multipart/related"
+    in the head, or a Blink "From: <Saved by ...>" + "Snapshot-Content-
+    Location:" pair. The head window is 4KB because a saved page's folded
+    Subject: line can be very long (encoded Bengali titles pushed
+    "MIME-Version:" to byte 1051 on a real All-in-One file).
+    """
+    if file_name.lower().endswith(('.mhtml', '.mht')):
+        return True
+    head = (file_bytes or b'')[:4096].lower()
+    if b'mime-version:' in head and b'multipart/related' in head:
+        return True
+    if head.startswith(b'from:') and b'snapshot-content-location:' in head:
+        return True
+    return False
+
+
 def parse_mhtml_to_mcqs(file_bytes: bytes, file_name: str, progress_cb=None) -> dict:
     """
     progress_cb(done:int, total:int) — optional callback, called after each
@@ -2251,7 +2273,7 @@ def parse_mhtml_to_mcqs(file_bytes: bytes, file_name: str, progress_cb=None) -> 
 
     img_map, html_body = {}, ""
 
-    if file_name.lower().endswith(('.mhtml', '.mht')):
+    if _looks_like_mhtml(file_bytes, file_name):
         msg = email.message_from_bytes(file_bytes, policy=_policy.default)
         # A saved page's MHTML can contain several text/html parts (ad
         # iframes, recaptcha frames, etc. alongside the real page) — picking
