@@ -15197,13 +15197,45 @@ async def handle_dwm_command(msg: dict):
     file_unique_id = reply["document"].get("file_unique_id")
     orig_filename = reply["document"].get("file_name")
 
+    # RAM-safety: big files go straight to disk (pyrogram download, pikepdf
+    # reads the path) so this page-count peek never loads the whole PDF into
+    # RAM -- mirrors /cut's DISK_PATH_THRESHOLD pattern (same OOM class on
+    # Render's 512MB RAM for 35MB+ files).
+    _DWM_PEEK_DISK_THRESHOLD = 35 * 1024 * 1024  # ~35MB
+    _dwm_peek_size = reply["document"].get("file_size", 0)
+    _dwm_peek_disk_path = None
     try:
         import pikepdf as _pikepdf
-        pdf_bytes_peek = await download_tg_file(file_id, chat_id=chat_id, message_id=reply["message_id"])
-        total_pages = len(_pikepdf.Pdf.open(BytesIO(pdf_bytes_peek)).pages)
+        if _dwm_peek_size and _dwm_peek_size > _DWM_PEEK_DISK_THRESHOLD:
+            _dwm_peek_disk_path = f"/tmp/dwmpeek_{chat_id}_{int(time.time()*1000)}.pdf"
+            _peek_result = await download_large_file_to_disk(
+                chat_id, reply["message_id"], _dwm_peek_disk_path)
+            if not _peek_result:
+                # pyrogram/disk path unavailable -- fall back to in-memory
+                # (works for anything the Bot API itself allows, i.e. <=50MB;
+                # above that download_tg_file fails honestly on its own).
+                pdf_bytes_peek = await download_tg_file(file_id, chat_id=chat_id, message_id=reply["message_id"])
+                total_pages = len(_pikepdf.Pdf.open(BytesIO(pdf_bytes_peek)).pages)
+                _dwm_peek_disk_path = None
+            else:
+                total_pages = len(_pikepdf.Pdf.open(_dwm_peek_disk_path).pages)
+        else:
+            pdf_bytes_peek = await download_tg_file(file_id, chat_id=chat_id, message_id=reply["message_id"])
+            total_pages = len(_pikepdf.Pdf.open(BytesIO(pdf_bytes_peek)).pages)
     except Exception as e:
+        if _dwm_peek_disk_path:
+            try:
+                os.remove(_dwm_peek_disk_path)
+            except Exception:
+                pass
         await send_msg(chat_id, f"❌ PDF পড়তে সমস্যা হয়েছে: {e}")
         return
+    finally:
+        if _dwm_peek_disk_path:
+            try:
+                os.remove(_dwm_peek_disk_path)
+            except Exception:
+                pass
 
     # 2026-11 (user request): /dwm now also accepts a page range/number
     # ("/dwm 2-3", "/dwm 1,2,5") -- only a number/comma/
