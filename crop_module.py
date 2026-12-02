@@ -9,7 +9,7 @@ import time
 
 import fitz  # PyMuPDF
 
-from core import send_msg, send_document, download_tg_file, download_large_file_to_disk
+from core import send_msg, send_document, download_tg_file, download_large_file_to_disk, edit_msg
 
 logger = logging.getLogger("quizbot.crop")
 
@@ -71,28 +71,68 @@ async def handle_crop_command(msg: dict):
     except ValueError as e:
         await send_msg(chat_id, f"❌ {e}")
         return
-    await send_msg(chat_id, "✂️ Crop হচ্ছে...")
+    # Lazy import: _dlcancel_kb/_wrap_dl_progress_cb/_DownloadCancelled live
+    # in app.py, which lazily imports this module back -- importing them at
+    # module level here would re-trigger app.py's full execution at import
+    # time, so pull them in only when actually needed (same pattern app.py
+    # already uses to import handle_crop_command from this file).
+    from app import _dlcancel_kb, _wrap_dl_progress_cb, _DownloadCancelled
+
+    file_name = doc.get("file_name", "file.pdf")
     file_size = doc.get("file_size", 0)
+    size_kb = round(file_size / 1024, 1) if file_size else "?"
+
+    status_r = await send_msg(chat_id, f"⏳ PDF download হচ্ছে...\n📄 {file_name}\n📦 {size_kb} KB")
+    status_msg_id = status_r.get("result", {}).get("message_id")
+    if status_msg_id:
+        await edit_msg(chat_id, status_msg_id,
+            f"⏳ PDF download হচ্ছে...\n📄 {file_name}\n📦 {size_kb} KB\n[░░░░░░░░░░ 0%]",
+            reply_markup=_dlcancel_kb(chat_id, status_msg_id))
+
     use_disk = file_size and file_size > DISK_PATH_THRESHOLD
     disk_path = None
+    _last_pct = {"v": -1}
+
+    def _bar(pct):
+        filled = pct // 10
+        return "█" * filled + "░" * (10 - filled)
+
+    async def _progress_inner(current, total):
+        if not total:
+            return
+        pct = int(current * 100 / total)
+        if pct != _last_pct["v"] and pct % 5 == 0 and status_msg_id:
+            _last_pct["v"] = pct
+            try:
+                await edit_msg(chat_id, status_msg_id,
+                    f"⏳ PDF download হচ্ছে...\n📄 {file_name}\n📦 {size_kb} KB\n[{_bar(pct)} {pct}%]",
+                    reply_markup=_dlcancel_kb(chat_id, status_msg_id))
+            except Exception:
+                pass
+
+    _progress = _wrap_dl_progress_cb(chat_id, status_msg_id, _progress_inner) if status_msg_id else _progress_inner
+
     try:
         if use_disk:
             disk_path = f"/tmp/cropsrc_{chat_id}_{int(time.time()*1000)}.pdf"
             result_path = await download_large_file_to_disk(
-                chat_id, reply["message_id"], disk_path)
+                chat_id, reply["message_id"], disk_path, progress_cb=_progress)
             if not result_path:
                 # disk path unavailable -- fall back to in-memory (works for
                 # anything the Bot API itself allows, i.e. <=50MB; above
                 # that download_tg_file fails honestly on its own).
                 logger.warning("[Crop] disk download unavailable, falling back to in-memory")
                 data = await download_tg_file(
-                    doc["file_id"], chat_id=chat_id, message_id=reply["message_id"])
+                    doc["file_id"], progress_cb=_progress, chat_id=chat_id, message_id=reply["message_id"])
                 disk_path = None
             else:
                 data = disk_path
         else:
             data = await download_tg_file(
-                doc["file_id"], chat_id=chat_id, message_id=reply["message_id"])
+                doc["file_id"], progress_cb=_progress, chat_id=chat_id, message_id=reply["message_id"])
+
+        if status_msg_id:
+            await edit_msg(chat_id, status_msg_id, f"✅ Download সম্পূর্ণ!\n⏳ Crop হচ্ছে...")
 
         out = await asyncio.to_thread(crop_pdf_bytes, data, t, b, l, r)
         name = (doc.get("file_name") or "file.pdf")
@@ -104,6 +144,9 @@ async def handle_crop_command(msg: dict):
             chat_id, out, f"{name}_cropped.pdf",
             caption=f"✅ Cropped\nT {t}% · B {b}% · L {l}% · R {r}%",
             mime_type="application/pdf")
+    except _DownloadCancelled:
+        if status_msg_id:
+            await edit_msg(chat_id, status_msg_id, "🛑 বাতিল করা হয়েছে।")
     except Exception as e:
         logger.exception("crop failed")
         await send_msg(chat_id, f"❌ Crop ব্যর্থ: {e}")
