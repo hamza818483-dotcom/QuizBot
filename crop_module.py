@@ -9,7 +9,7 @@ import time
 
 import fitz  # PyMuPDF
 
-from core import send_msg, send_document, download_tg_file, download_large_file_to_disk, edit_msg
+from core import send_msg, send_document, download_tg_file, download_large_file_to_disk, edit_msg, RELAY_GROUP_CHAT_ID, tg_post
 
 logger = logging.getLogger("quizbot.crop")
 
@@ -138,12 +138,51 @@ async def handle_crop_command(msg: dict):
         name = (doc.get("file_name") or "file.pdf")
         if name.lower().endswith(".pdf"):
             name = name[:-4]
-        # send_document already handles >50MB output internally (userbot
-        # fallback) -- no manual relay-group branching needed here.
-        await send_document(
-            chat_id, out, f"{name}_cropped.pdf",
-            caption=f"✅ Cropped\nT {t}% · B {b}% · L {l}% · R {r}%",
-            mime_type="application/pdf")
+        out_name = f"{name}_cropped.pdf"
+        caption = f"✅ Cropped\nT {t}% · B {b}% · L {l}% · R {r}%"
+
+        # Telegram's bot-upload cap is 50MB -- a direct DM send_document
+        # above that would otherwise fall through to send_document's own
+        # userbot fallback, which uploads straight to chat_id. For a
+        # private DM the userbot account generally does NOT share a chat
+        # with the user, so that upload lands nowhere the user can see.
+        # Route through RELAY_GROUP_CHAT_ID (bot+userbot both members
+        # there) instead, then forward that same message into the user's
+        # DM -- same pattern /cut and /dwm already use.
+        out_size = len(out)
+        TG_BOT_UPLOAD_LIMIT = 50 * 1024 * 1024  # 50MB
+        if out_size > TG_BOT_UPLOAD_LIMIT and RELAY_GROUP_CHAT_ID and chat_id != RELAY_GROUP_CHAT_ID:
+            if status_msg_id:
+                await edit_msg(chat_id, status_msg_id, "⏳ ফাইল 50MB+ — relay group দিয়ে পাঠানো হচ্ছে...")
+            relay_res = await send_document(RELAY_GROUP_CHAT_ID, out, out_name, caption=caption, mime_type="application/pdf")
+            if not relay_res.get("ok"):
+                err = relay_res.get("error") or relay_res.get("description") or "unknown error"
+                logger.error(f"[Crop] relay group send_document failed: {err}")
+                if status_msg_id:
+                    await edit_msg(chat_id, status_msg_id, f"❌ Relay group এ পাঠাতে ব্যর্থ: {err}")
+                return
+            relay_msg_id = relay_res.get("result", {}).get("message_id")
+            fwd_res = await tg_post("forwardMessage", {
+                "chat_id": chat_id,
+                "from_chat_id": RELAY_GROUP_CHAT_ID,
+                "message_id": relay_msg_id,
+            })
+            if not fwd_res.get("ok"):
+                err = fwd_res.get("error") or fwd_res.get("description") or "unknown error"
+                logger.error(f"[Crop] forwardMessage to DM failed: {err}")
+                if status_msg_id:
+                    await edit_msg(chat_id, status_msg_id, f"❌ DM এ forward করতে ব্যর্থ: {err}\n(Group এ ফাইলটা আছে)")
+                return
+            if status_msg_id:
+                await edit_msg(chat_id, status_msg_id, "✅ সম্পন্ন! (50MB+ হওয়ায় relay group হয়ে পাঠানো হয়েছে)")
+        elif out_size > TG_BOT_UPLOAD_LIMIT and not RELAY_GROUP_CHAT_ID:
+            logger.error("[Crop] output >50MB but RELAY_GROUP_CHAT_ID/CHAT_ID env var not set")
+            if status_msg_id:
+                await edit_msg(chat_id, status_msg_id, "❌ ফাইল 50MB+ কিন্তু relay group configure করা নেই (CHAT_ID env var)।")
+            return
+        else:
+            await send_document(
+                chat_id, out, out_name, caption=caption, mime_type="application/pdf")
     except _DownloadCancelled:
         if status_msg_id:
             await edit_msg(chat_id, status_msg_id, "🛑 বাতিল করা হয়েছে।")
