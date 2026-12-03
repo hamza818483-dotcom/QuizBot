@@ -2905,6 +2905,29 @@ async def _run_pagewise_prerender_job(pdf_id: int, file_url: str, page_count: in
     urls = urls[:page_count]
     done_count = sum(1 for u in urls if u)
     failed_pages = []
+    save_lock = asyncio.Lock()
+
+    async def save_progress():
+        # Persists urls (as far as rendering has gotten) to book_pdfs right
+        # now, not only at the very end — so if this process dies mid-job
+        # (HF Space restart/OOM/deploy), Resume only has to redo whatever
+        # wasn't saved yet instead of starting over from page 1. Lock keeps
+        # concurrent render_one calls from racing each other's PATCH.
+        async with save_lock:
+            try:
+                async with httpx.AsyncClient(timeout=20) as client:
+                    await client.patch(
+                        f"{LMS_SUPABASE_URL}/rest/v1/book_pdfs",
+                        headers={
+                            "apikey": LMS_SUPABASE_SERVICE_KEY,
+                            "Authorization": f"Bearer {LMS_SUPABASE_SERVICE_KEY}",
+                            "Content-Type": "application/json",
+                        },
+                        params={"id": f"eq.{pdf_id}"},
+                        json={"page_image_urls": urls},
+                    )
+            except Exception as e:
+                logger.warning(f"[PagewisePrerender] incremental save failed for pdf {pdf_id}: {e}")
 
     async def report(final: bool = False, error: str = ""):
         pct = int(done_count * 100 / page_count) if page_count else 0
@@ -2947,6 +2970,10 @@ async def _run_pagewise_prerender_job(pdf_id: int, file_url: str, page_count: in
                     logger.warning(f"[PagewisePrerender] page {page_num} failed: {e}")
                     failed_pages.append(page_num)
                 done_count += 1
+                # Every 5 pages (plus the very last one), persist what's
+                # rendered so far to book_pdfs — not just a progress DM.
+                if done_count % 5 == 0 or done_count == page_count:
+                    await save_progress()
                 if done_count % 3 == 0 or done_count == page_count:
                     await report()
 
@@ -2958,17 +2985,7 @@ async def _run_pagewise_prerender_job(pdf_id: int, file_url: str, page_count: in
         except Exception:
             pass
 
-        async with httpx.AsyncClient(timeout=20) as client:
-            await client.patch(
-                f"{LMS_SUPABASE_URL}/rest/v1/book_pdfs",
-                headers={
-                    "apikey": LMS_SUPABASE_SERVICE_KEY,
-                    "Authorization": f"Bearer {LMS_SUPABASE_SERVICE_KEY}",
-                    "Content-Type": "application/json",
-                },
-                params={"id": f"eq.{pdf_id}"},
-                json={"page_image_urls": urls},
-            )
+        await save_progress()  # final save, covers any pages since the last periodic one
         await report(final=True)
     except Exception as e:
         logger.error(f"[PagewisePrerender] job failed for pdf {pdf_id}: {e}")
