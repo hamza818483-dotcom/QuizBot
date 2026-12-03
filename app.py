@@ -128,7 +128,6 @@ from pdf_handler import (
 from core import (
     logger, app, sb, sb_exec,
     BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, OWNER_ID, RELAY_GROUP_CHAT_ID,
-    LMS_SUPABASE_URL, LMS_SUPABASE_SERVICE_KEY,
     CF_WORKER_URL, CF_WORKER_URL_2, HF_SPACE_URL, RENDER_URL, D1_TOKEN, TG_API, GH_PAGES_EXAM_URL, GH_PAGES_QUICK_URL, _tg_mode, _running_on, IS_RENDER, RAM_LIMIT_MB, _malloc_trim,
     d1_set, d1_get, d1_del, d1_query, d1_select, d1_run,
     tg_post, send_msg, send_rich_msg, edit_rich_msg, edit_msg, edit_msg_caption, send_photo, send_photo_by_id,
@@ -1186,12 +1185,6 @@ NEW_EXAM_JOBS = {}
 # instead of a Telegram command.
 # ============================================================
 LMS_API_SECRET = os.environ.get("LMS_API_SECRET", "")
-# Server-side PDF page prerender (/api/prerender-pdf) — same R2 worker +
-# admin key LMS-1's PagewiseMCQ.tsx uses client-side (VITE_PAGEWISE_R2_URL /
-# VITE_PAGEWISE_ADMIN_KEY), set here without the VITE_ prefix so the admin
-# doesn't need to sit with the browser tab open during prerender anymore.
-PAGEWISE_R2_URL = os.environ.get("PAGEWISE_R2_URL", "").rstrip("/")
-PAGEWISE_ADMIN_KEY = os.environ.get("PAGEWISE_ADMIN_KEY", "")
 SMS_RELAY_SECRET = os.environ.get("SMS_RELAY_SECRET", "")
 # Serializes SMS-payment matching: if several enrollment SMS arrive close
 # together (e.g. many students join around the same time), each one's
@@ -2876,156 +2869,6 @@ async def pagewise_progress_dm(request: Request):
     await notify_owner_edit(text, box)
     if done or stopped or error:
         PAGEWISE_GEN_DM.pop(pdf_id, None)
-    return JSONResponse({"ok": True})
-
-
-# pdf_id (str) -> {"id": message_id} — owner DM progress box for server-side
-# prerender jobs, same pattern as PAGEWISE_GEN_DM above but separate so a
-# prerender and an AI-generation run on the same PDF don't fight over one
-# message.
-PAGEWISE_PRERENDER_DM = {}
-
-
-async def _run_pagewise_prerender_job(pdf_id: int, file_url: str, page_count: int, existing_urls: list, book_title: str):
-    """Renders every page of a book PDF to a JPEG (PyMuPDF, server-side —
-    no browser tab needed) and uploads each to R2, then writes the full
-    page_image_urls array back to LMS's book_pdfs row. Mirrors the client
-    version (prerenderAndUploadPages in PagewiseMCQ.tsx) page-for-page so
-    an admin who starts a prerender from the browser and loses connection
-    can still have it finish here; the browser-side function stays as a
-    fallback for when PAGEWISE_R2_URL isn't configured on this bot.
-    """
-    try:
-        import pymupdf as fitz
-    except Exception:
-        import fitz
-
-    box = PAGEWISE_PRERENDER_DM.setdefault(str(pdf_id), {})
-    urls = list(existing_urls) + [""] * max(0, page_count - len(existing_urls))
-    urls = urls[:page_count]
-    done_count = sum(1 for u in urls if u)
-    failed_pages = []
-    save_lock = asyncio.Lock()
-
-    async def save_progress():
-        # Persists urls (as far as rendering has gotten) to book_pdfs right
-        # now, not only at the very end — so if this process dies mid-job
-        # (HF Space restart/OOM/deploy), Resume only has to redo whatever
-        # wasn't saved yet instead of starting over from page 1. Lock keeps
-        # concurrent render_one calls from racing each other's PATCH.
-        async with save_lock:
-            try:
-                async with httpx.AsyncClient(timeout=20) as client:
-                    await client.patch(
-                        f"{LMS_SUPABASE_URL}/rest/v1/book_pdfs",
-                        headers={
-                            "apikey": LMS_SUPABASE_SERVICE_KEY,
-                            "Authorization": f"Bearer {LMS_SUPABASE_SERVICE_KEY}",
-                            "Content-Type": "application/json",
-                        },
-                        params={"id": f"eq.{pdf_id}"},
-                        json={"page_image_urls": urls},
-                    )
-            except Exception as e:
-                logger.warning(f"[PagewisePrerender] incremental save failed for pdf {pdf_id}: {e}")
-
-    async def report(final: bool = False, error: str = ""):
-        pct = int(done_count * 100 / page_count) if page_count else 0
-        if error:
-            text = f"❌ Prerender ব্যর্থ — {book_title or f'PDF #{pdf_id}'}\n{error}"
-        elif final:
-            text = f"✅ Prerender সম্পন্ন — {book_title or f'PDF #{pdf_id}'}\n📄 {done_count}/{page_count} পেইজ"
-            if failed_pages:
-                text += f"\n⚠️ ব্যর্থ পেইজ: {', '.join(str(p) for p in failed_pages[:10])}{'...' if len(failed_pages) > 10 else ''}"
-        else:
-            text = f"⏳ Prerender চলছে — {book_title or f'PDF #{pdf_id}'}\n📄 পেইজ: {done_count}/{page_count} ({pct}%)"
-        await notify_owner_edit(text, box)
-
-    try:
-        async with httpx.AsyncClient(timeout=60) as client:
-            dl = await client.get(file_url)
-            dl.raise_for_status()
-            pdf_bytes = dl.content
-
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        sem = asyncio.Semaphore(4)
-
-        async def render_one(page_num: int):
-            nonlocal done_count
-            async with sem:
-                try:
-                    page = doc.load_page(page_num - 1)
-                    pix = page.get_pixmap(dpi=150)
-                    jpeg_bytes = pix.tobytes("jpeg", jpg_quality=85)
-                    async with httpx.AsyncClient(timeout=30) as client:
-                        res = await client.put(
-                            f"{PAGEWISE_R2_URL}/upload-page",
-                            params={"pdfId": pdf_id, "page": page_num},
-                            headers={"apikey": PAGEWISE_ADMIN_KEY, "Content-Type": "image/jpeg"},
-                            content=jpeg_bytes,
-                        )
-                        res.raise_for_status()
-                    urls[page_num - 1] = f"{PAGEWISE_R2_URL}/read-page?key=pagewise-pages/{pdf_id}/{page_num}.jpg"
-                except Exception as e:
-                    logger.warning(f"[PagewisePrerender] page {page_num} failed: {e}")
-                    failed_pages.append(page_num)
-                done_count += 1
-                # Every 5 pages (plus the very last one), persist what's
-                # rendered so far to book_pdfs — not just a progress DM.
-                if done_count % 5 == 0 or done_count == page_count:
-                    await save_progress()
-                if done_count % 3 == 0 or done_count == page_count:
-                    await report()
-
-        await asyncio.gather(*[
-            render_one(p) for p in range(1, page_count + 1) if not urls[p - 1]
-        ])
-        try:
-            doc.close()
-        except Exception:
-            pass
-
-        await save_progress()  # final save, covers any pages since the last periodic one
-        await report(final=True)
-    except Exception as e:
-        logger.error(f"[PagewisePrerender] job failed for pdf {pdf_id}: {e}")
-        await report(error=str(e))
-    finally:
-        PAGEWISE_PRERENDER_DM.pop(str(pdf_id), None)
-
-
-@app.post("/api/prerender-pdf")
-async def prerender_pdf(request: Request):
-    """
-    LMS PagewiseMCQ.tsx calls this right after a new PDF upload (or on
-    'Prerender আবার চালু করো' Resume) instead of rendering pages in the
-    browser itself — so the admin can close the tab immediately instead
-    of keeping it open until every page finishes. Body: {
-      secret, pdf_id, file_url, page_count, existing_urls?, book_title?
-    }
-    Runs as a fire-and-forget background job (owner gets live progress
-    via Telegram DM, same as AI MCQ generation); LMS just polls
-    book_pdfs.page_image_urls itself to know when it's done, so no
-    job_id/status endpoint is needed here.
-    """
-    if not LMS_API_SECRET:
-        logger.warning("[PagewisePrerender] SECURITY: LMS_API_SECRET not set -- endpoint accepting unauthenticated requests!")
-    data = await request.json()
-    if LMS_API_SECRET and data.get("secret") != LMS_API_SECRET:
-        return JSONResponse({"error": "unauthorized"}, status_code=403)
-    if not PAGEWISE_R2_URL or not PAGEWISE_ADMIN_KEY:
-        return JSONResponse({"error": "PAGEWISE_R2_URL/PAGEWISE_ADMIN_KEY not configured on bot"}, status_code=500)
-
-    pdf_id = data.get("pdf_id")
-    file_url = str(data.get("file_url") or "").strip()
-    page_count = int(data.get("page_count") or 0)
-    existing_urls = data.get("existing_urls") or []
-    book_title = str(data.get("book_title") or "").strip()
-
-    if not pdf_id or not file_url or page_count <= 0:
-        return JSONResponse({"error": "pdf_id, file_url, page_count are required"}, status_code=400)
-
-    _spawn_task(_run_pagewise_prerender_job(int(pdf_id), file_url, page_count, existing_urls, book_title))
     return JSONResponse({"ok": True})
 
 
