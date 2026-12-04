@@ -453,10 +453,7 @@ async function r2ImagePut(request, env) {
     }
     const safeExt = (ext || 'png').toLowerCase().replace(/[^a-z0-9]/g, '') || 'png';
     const contentType = IMG_EXT_TO_CONTENT_TYPE[safeExt] || 'application/octet-stream';
-    // atob -> binary string -> Uint8Array (Workers runtime has atob globally)
-    const binStr = atob(image_base64);
-    const bytes = new Uint8Array(binStr.length);
-    for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+    const bytes = b64ToBytes(image_base64);
     const key = `qbm-images/${id}.${safeExt}`;
     await env.PDF_BUCKET.put(key, bytes, { httpMetadata: { contentType } });
     const base = env.PUBLIC_IMG_BASE || `${new URL(request.url).origin}`;
@@ -705,6 +702,19 @@ async function handleTgFileProxy(request, url) {
 }
 
 // ============================================================
+// Fast base64 -> Uint8Array. Workers CPU-time is limited; a manual
+// JS for-loop doing charCodeAt() per byte is slow enough on large
+// files (tens of MB) that it can exceed the CPU limit and kill the
+// isolate mid-request (observed as silent/empty failures on big
+// PDFs). Uint8Array.from(str, callback) lets V8 run the mapping as
+// a single optimized native call instead of an interpreted loop.
+// ============================================================
+function b64ToBytes(b64) {
+  const binaryStr = atob(b64);
+  return Uint8Array.from(binaryStr, (c) => c.charCodeAt(0));
+}
+
+// ============================================================
 // TG SEND PHOTO PROXY (multipart)
 // ============================================================
 async function handleTgSendPhoto(request) {
@@ -714,11 +724,7 @@ async function handleTgSendPhoto(request) {
     const photoB64 = body.photo_b64;
     if (!photoB64) return jsonResp({ ok: false, error: 'No photo_b64' }, 400);
 
-    const binaryStr = atob(photoB64);
-    const bytes = new Uint8Array(binaryStr.length);
-    for (let i = 0; i < binaryStr.length; i++) {
-      bytes[i] = binaryStr.charCodeAt(i);
-    }
+    const bytes = b64ToBytes(photoB64);
 
     const formData = new FormData();
     formData.append('chat_id', String(body.chat_id));
@@ -751,11 +757,7 @@ async function handleTgSendDoc(request) {
     const docB64 = body.doc_b64;
     if (!docB64) return jsonResp({ ok: false, error: 'No doc_b64' }, 400);
 
-    const binaryStr = atob(docB64);
-    const bytes = new Uint8Array(binaryStr.length);
-    for (let i = 0; i < binaryStr.length; i++) {
-      bytes[i] = binaryStr.charCodeAt(i);
-    }
+    const bytes = b64ToBytes(docB64);
 
     const filename = body.filename || 'file';
     const isAscii = /^[\x00-\x7F]*$/.test(filename);

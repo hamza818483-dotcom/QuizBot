@@ -1292,7 +1292,16 @@ async def send_document(chat_id, file_bytes: bytes, filename: str,
     # with guaranteed failure. Raised close to Telegram's 50MB ceiling so
     # CF Worker (the only path that works here) is always tried first;
     # the base64 double-buffer risk is secondary to a guaranteed failure.
-    SKIP_CF_THRESHOLD = 45 * 1024 * 1024  # ~45MB raw -- keep CF Worker as primary path up to near TG's 50MB cap
+    # 2026-12-04: the Worker's atob-decode was previously a manual
+    # char-by-char JS loop, which could burn enough CPU time on large
+    # files (e.g. 48MB) to get the isolate killed mid-request — the
+    # actual cause of the "exceeds CF threshold, skipping" -> guaranteed
+    # direct-path ConnectError failures seen in logs. The Worker now
+    # decodes via Uint8Array.from(str, charCodeAt) (b64ToBytes), a single
+    # native call instead of an interpreted loop, so it's no longer the
+    # bottleneck at these sizes. Never skip CF now — direct is a dead
+    # path on HF regardless of size, so skipping CF only guarantees failure.
+    SKIP_CF_THRESHOLD = TG_MAX_UPLOAD  # effectively disabled; CF Worker handles full range now
     skip_cf = len(file_bytes) > SKIP_CF_THRESHOLD
     if skip_cf:
         logger.warning(f"[sendDoc] file {len(file_bytes)}B exceeds CF threshold, skipping CF Worker paths")
