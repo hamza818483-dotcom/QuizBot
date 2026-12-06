@@ -1,0 +1,33 @@
+name: Deploy atlasquizbotpro Worker to Cloudflare
+
+# Deploys pages_deploy/_worker.js (the atlasquizbotpro Worker's source) to
+# Cloudflare on every push to main that touches this file, or manually via
+# workflow_dispatch. Needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID
+# repo secrets (Workers Scripts:Edit permission on the token).
+#
+# IMPORTANT: this worker uses a D1 binding (DB) and env vars
+# (ATLAS_BOT_TOKEN/QUIZ_BOT_TOKEN, D1_TOKEN, RENDER_URL, RENDER_URL_2,
+# OWNER_ID) configured on the Cloudflare dashboard for atlasquizbotpro.
+# wrangler deploy with --name only pushes code; it does NOT create or
+# touch bindings on an existing worker with no wrangler.toml, so existing
+# dashboard-configured bindings/vars are preserved as-is on redeploy.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "pages_deploy/_worker.js"
+  workflow_dispatch: {}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy Worker with Wrangler
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy pages_deploy/_worker.js --name atlasquizbotpro --compatibility-date=2024-01-01
