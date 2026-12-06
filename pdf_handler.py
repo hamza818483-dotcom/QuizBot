@@ -1742,7 +1742,12 @@ async def _pdfs_gemini_call_with_retry(prompt: str, img: Image.Image, log_tag: s
             except Exception as e:
                 err_str = _gemini_full_error_text(e)
                 if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "quota" in err_str.lower():
-                    is_daily = "PerDay" in err_str or "generate_content_free_tier_requests" in err_str
+                    # quota_limit_value: '0' = permanently disabled quota
+                    # (billing/project issue), not a transient per-minute
+                    # limit -- treat like daily-exhausted so it isn't
+                    # retried every short cooldown cycle.
+                    is_zero_quota = "quota_limit_value" in err_str and "'0'" in err_str
+                    is_daily = is_zero_quota or "PerDay" in err_str or "generate_content_free_tier_requests" in err_str
                     # Don't poison the shared per-key flag with a fallback
                     # model's own exhaustion -- it's a separate quota bucket.
                     if not _is_fallback:
@@ -1932,7 +1937,12 @@ async def generate_pdfs_call2_mcqs(img: Image.Image, headings: list, topic: str,
             except Exception as e:
                 err_str = _gemini_full_error_text(e)
                 if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "quota" in err_str.lower():
-                    is_daily = "PerDay" in err_str or "generate_content_free_tier_requests" in err_str
+                    # quota_limit_value: '0' = permanently disabled quota
+                    # (billing/project issue), not a transient per-minute
+                    # limit -- treat like daily-exhausted so it isn't
+                    # retried every short cooldown cycle.
+                    is_zero_quota = "quota_limit_value" in err_str and "'0'" in err_str
+                    is_daily = is_zero_quota or "PerDay" in err_str or "generate_content_free_tier_requests" in err_str
                     if not _is_fallback:
                         key_rotator.mark_rate_limited(key, daily_exhausted=is_daily)
                     _consecutive_infra_fails = 0
@@ -2953,8 +2963,17 @@ async def generate_mcq_from_image(
         except Exception:
             pass  # classifier is best-effort visibility only, never blocks the real retry logic
         if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "quota" in err_str.lower():
-            is_daily = "PerDay" in err_str or "generate_content_free_tier_requests" in err_str
-            if is_daily:
+            # quota_limit_value: '0' means Google has this key/project's
+            # GenerateContent quota permanently disabled (billing/project
+            # issue, not a transient per-minute limit) -- a normal cooldown
+            # just retries the same dead key forever every cycle. Treat it
+            # like a daily-exhausted key (skip until manually cleared)
+            # rather than a short rate-limit cooldown.
+            is_zero_quota = "quota_limit_value" in err_str and "'0'" in err_str
+            is_daily = is_zero_quota or "PerDay" in err_str or "generate_content_free_tier_requests" in err_str
+            if is_zero_quota:
+                logger.error(f"[Gemini] Attempt {attempt+1}: key has ZERO quota allocation (billing/project issue) — marking exhausted: {err_label}")
+            elif is_daily:
                 logger.warning(f"[Gemini] Attempt {attempt+1}: daily quota exhausted — skipping this key until Pacific-day quota reset: {err_label}")
             else:
                 logger.warning(f"[Gemini] Attempt {attempt+1} rate-limited (429), cooling down key for {key_rotator.COOLDOWN_SECONDS}s: {err_label}")
@@ -3127,7 +3146,12 @@ Return ONLY valid JSON array, no markdown, no extra text:
         except Exception as e:
             err_str = _gemini_full_error_text(e)
             if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "quota" in err_str.lower():
-                is_daily = "PerDay" in err_str or "generate_content_free_tier_requests" in err_str
+                # quota_limit_value: '0' = permanently disabled quota
+                # (billing/project issue), not a transient per-minute
+                # limit -- treat like daily-exhausted so it isn't retried
+                # every short cooldown cycle.
+                is_zero_quota = "quota_limit_value" in err_str and "'0'" in err_str
+                is_daily = is_zero_quota or "PerDay" in err_str or "generate_content_free_tier_requests" in err_str
                 key_rotator.mark_rate_limited(key, daily_exhausted=is_daily)
                 logger.warning(f"[Gemini-Text] Attempt {attempt+1} rate-limited (429){' [daily quota]' if is_daily else ''}, cooling down: {e}")
             elif ("SUSPENDED" in err_str.upper() or "API_KEY_INVALID" in err_str.upper()

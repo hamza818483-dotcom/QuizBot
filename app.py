@@ -6405,7 +6405,12 @@ def classify_ai_error(e: Exception, provider: str, page_num: int = 0) -> str:
     err_upper = err_str.upper()
     type_name = type(e).__name__
 
-    if isinstance(e, (asyncio.TimeoutError,)) or "TIMEOUT" in type_name.upper() or (not err_str and "timeout" in type_name.lower()):
+    if (isinstance(e, (asyncio.TimeoutError,)) or "TIMEOUT" in type_name.upper()
+            or (not err_str and "timeout" in type_name.lower())
+            or "DEADLINE_EXCEEDED" in err_upper or "504" in err_str):
+        # DEADLINE_EXCEEDED (Gemini's "504" equivalent) was previously
+        # unmatched by any branch here and fell through to "other", hiding
+        # a real transient-timeout failure mode behind a useless label.
         category = "timeout"
     elif "503" in err_str or "UNAVAILABLE" in err_upper:
         category = "overloaded_503"
