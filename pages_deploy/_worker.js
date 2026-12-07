@@ -59,6 +59,11 @@ export default {
     // TG send document (multipart)
     if (url.pathname === '/tg-senddoc') return await handleTgSendDoc(request);
 
+    // TG send document — raw binary multipart (no base64, no JSON body;
+    // metadata comes in via query params/headers). Avoids CPU/memory
+    // doubling from base64 encode(Python)+decode(Worker) entirely.
+    if (url.pathname === '/tg-senddoc-raw' && request.method === 'POST') return await handleTgSendDocRaw(request, url);
+
     // v4.2: HF account permanently banned — these routes now go to Render.
     // NOTE: checked BEFORE the generic /api/exam/ prefix match below, since
     // /api/exam/result also starts with /api/exam/ and was being swallowed
@@ -719,16 +724,30 @@ async function handleTgFileProxy(request, url) {
 }
 
 // ============================================================
-// Fast base64 -> Uint8Array. Workers CPU-time is limited; a manual
-// JS for-loop doing charCodeAt() per byte is slow enough on large
-// files (tens of MB) that it can exceed the CPU limit and kill the
-// isolate mid-request (observed as silent/empty failures on big
-// PDFs). Uint8Array.from(str, callback) lets V8 run the mapping as
-// a single optimized native call instead of an interpreted loop.
+// Fast base64 -> Uint8Array. Workers CPU-time is limited.
+// Uint8Array.from(str, callback) is STILL a per-character JS callback
+// loop under the hood (confirmed root cause of CF isolate CPU-limit
+// kills / 503s on large files, 2026-12-07) -- it only moved the loop,
+// it didn't remove it. Uint8Array.fromBase64() is the real native/
+// bulk decoder (newer runtime API, no per-char JS callback at all).
+// Fall back to the chunked manual loop only if the native API is
+// unavailable in this runtime, so small/edge deploys don't hard-fail.
 // ============================================================
 function b64ToBytes(b64) {
+  if (typeof Uint8Array.fromBase64 === 'function') {
+    return Uint8Array.fromBase64(b64);
+  }
+  // Fallback: chunked decode so no single CPU burst is huge enough
+  // to hit the isolate's CPU-time limit on large files.
   const binaryStr = atob(b64);
-  return Uint8Array.from(binaryStr, (c) => c.charCodeAt(0));
+  const len = binaryStr.length;
+  const bytes = new Uint8Array(len);
+  const CHUNK = 65536;
+  for (let offset = 0; offset < len; offset += CHUNK) {
+    const end = Math.min(offset + CHUNK, len);
+    for (let i = offset; i < end; i++) bytes[i] = binaryStr.charCodeAt(i);
+  }
+  return bytes;
 }
 
 // ============================================================
@@ -836,6 +855,97 @@ async function handleTgSendDoc(request) {
         `--${boundary}\r\nContent-Disposition: form-data; name="document"; ` +
         `filename="${asciiFallback}"; filename*=UTF-8''${encodedFilenameStar}\r\n` +
         `Content-Type: ${body.mime_type || 'application/octet-stream'}\r\n\r\n`
+      ));
+      parts.push(bytes);
+      parts.push(enc.encode(`\r\n--${boundary}--\r\n`));
+
+      const totalLen = parts.reduce((sum, p) => sum + p.length, 0);
+      const fullBody = new Uint8Array(totalLen);
+      let offset = 0;
+      for (const p of parts) { fullBody.set(p, offset); offset += p.length; }
+
+      resp = await fetch(`https://api.telegram.org/bot${token}/sendDocument`, {
+        method: 'POST',
+        headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+        body: fullBody,
+      });
+    }
+
+    const result = await resp.json();
+    return new Response(JSON.stringify(result), {
+      status: resp.status, headers: { 'Content-Type': 'application/json' }
+    });
+  } catch (e) {
+    return jsonResp({ ok: false, error: e.message }, 500);
+  }
+}
+
+// ============================================================
+// TG SEND DOCUMENT PROXY — RAW BINARY (no base64 anywhere)
+// Python sends the raw file bytes as the request body; all metadata
+// (chat_id, filename, caption, etc.) travels as URL query params so
+// the body stays pure binary. This removes BOTH CPU costs at once:
+// Python-side base64.b64encode() (which also doubled RAM — see
+// core.py comment near SKIP_CF_THRESHOLD) and Worker-side b64ToBytes
+// decode. The Worker never materializes the file as a string at all.
+// ============================================================
+async function handleTgSendDocRaw(request, url) {
+  try {
+    const token = globalThis.ATLAS_BOT_TOKEN;
+    const bytes = new Uint8Array(await request.arrayBuffer());
+
+    const chat_id = url.searchParams.get('chat_id') || '';
+    const caption = url.searchParams.get('caption') || '';
+    const parse_mode = url.searchParams.get('parse_mode') || '';
+    const reply_to_message_id = url.searchParams.get('reply_to_message_id') || '';
+    const message_thread_id = url.searchParams.get('message_thread_id') || '';
+    const reply_markup = url.searchParams.get('reply_markup') || '';
+    const mime_type = url.searchParams.get('mime_type') || 'application/octet-stream';
+    const filename = decodeURIComponent(url.searchParams.get('filename') || 'file');
+
+    if (!chat_id) return jsonResp({ ok: false, error: 'Missing chat_id' }, 400);
+
+    const isAscii = /^[\x00-\x7F]*$/.test(filename);
+    let resp;
+
+    if (isAscii) {
+      const formData = new FormData();
+      formData.append('chat_id', chat_id);
+      formData.append('caption', caption);
+      if (parse_mode) formData.append('parse_mode', parse_mode);
+      formData.append('document', new Blob([bytes], { type: mime_type }), filename);
+      if (reply_to_message_id) formData.append('reply_to_message_id', reply_to_message_id);
+      if (message_thread_id) formData.append('message_thread_id', message_thread_id);
+      if (reply_markup) formData.append('reply_markup', reply_markup);
+      resp = await fetch(`https://api.telegram.org/bot${token}/sendDocument`, { method: 'POST', body: formData });
+    } else {
+      // Same RFC5987 hand-built multipart path as handleTgSendDoc, just
+      // fed from the already-raw `bytes` with zero decode step.
+      const boundary = '----AtlasWM' + crypto.randomUUID().replace(/-/g, '');
+      const enc = new TextEncoder();
+      const parts = [];
+      const pushField = (name, value) => {
+        parts.push(enc.encode(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`
+        ));
+      };
+      pushField('chat_id', chat_id);
+      pushField('caption', caption);
+      if (parse_mode) pushField('parse_mode', parse_mode);
+      if (reply_to_message_id) pushField('reply_to_message_id', reply_to_message_id);
+      if (message_thread_id) pushField('message_thread_id', message_thread_id);
+      if (reply_markup) pushField('reply_markup', reply_markup);
+
+      const safeFilename = filename.replace(/"/g, "'");
+      const asciiFallback = safeFilename.replace(/[^\x00-\x7F]/g, '_');
+      const encodedFilenameStar = encodeURIComponent(safeFilename)
+        .replace(/['()]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())
+        .replace(/\*/g, '%2A');
+
+      parts.push(enc.encode(
+        `--${boundary}\r\nContent-Disposition: form-data; name="document"; ` +
+        `filename="${asciiFallback}"; filename*=UTF-8''${encodedFilenameStar}\r\n` +
+        `Content-Type: ${mime_type}\r\n\r\n`
       ));
       parts.push(bytes);
       parts.push(enc.encode(`\r\n--${boundary}--\r\n`));

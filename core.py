@@ -1263,6 +1263,20 @@ async def send_document(chat_id, file_bytes: bytes, filename: str,
         logger.error(f"[sendDoc] file {size_mb:.1f}MB exceeds Telegram's 50MB bot upload limit (userbot fallback unavailable/failed)")
         return {"ok": False, "error": f"File is {size_mb:.1f}MB — Telegram bots can only upload files up to 50MB."}
 
+    # Raw-binary query params (2026-12-07 fix): metadata travels in the URL,
+    # file_bytes go straight into the request body with NO base64 anywhere —
+    # removes the Python-side encode + in-memory double-buffer entirely
+    # (see SKIP_CF_THRESHOLD comment above for the old RAM problem this caused).
+    raw_params = {
+        "chat_id": str(chat_id), "caption": caption, "parse_mode": parse_mode,
+        "filename": filename, "mime_type": mime_type,
+    }
+    if reply_to_message_id: raw_params["reply_to_message_id"] = str(reply_to_message_id)
+    if message_thread_id: raw_params["message_thread_id"] = str(message_thread_id)
+    if reply_markup: raw_params["reply_markup"] = json.dumps(reply_markup)
+
+    # Legacy b64 JSON body kept only as a fallback path (older Worker deploy
+    # without /tg-senddoc-raw, or if the raw path errors for an unseen reason).
     data = {
         "chat_id": str(chat_id), "caption": caption, "parse_mode": parse_mode,
         "filename": filename, "mime_type": mime_type,
@@ -1328,10 +1342,31 @@ async def send_document(chat_id, file_bytes: bytes, filename: str,
     # instead of guessing.
     _sd_t0 = time.monotonic()
     if not skip_cf:
+        # ── Primary: raw-binary endpoint (no base64 anywhere) ──
         try:
             c = await _get_shared_http_client()
+            r = await c.post(f"{CF_WORKER_URL}/tg-senddoc-raw", params=raw_params,
+                              content=file_bytes, timeout=60)
+            logger.info(f"[sendDoc] CF raw-primary responded in {time.monotonic()-_sd_t0:.1f}s (file={len(file_bytes)}B)")
+            result = _parse_cf_resp(r, "CF raw-primary")
+            if result.get("ok"): return result
+            _err_desc = result.get("description") or result.get("error") or ""
+            logger.warning(f"[sendDoc] CF raw-primary non-ok: {_err_desc}")
+            if "message to be replied not found" in str(_err_desc).lower() and "reply_to_message_id" in raw_params:
+                logger.warning("[sendDoc] reply target gone — retrying raw without reply_to_message_id")
+                retry_params = {k: v for k, v in raw_params.items() if k != "reply_to_message_id"}
+                r = await c.post(f"{CF_WORKER_URL}/tg-senddoc-raw", params=retry_params,
+                                  content=file_bytes, timeout=60)
+                result = _parse_cf_resp(r, "CF raw-primary (no-reply retry)")
+                if result.get("ok"): return result
+        except Exception as e:
+            _e_desc = f"{type(e).__name__}: {e}" if str(e) else f"{type(e).__name__} (no message)"
+            logger.warning(f"[sendDoc] CF raw-primary failed: {_e_desc}")
+
+        # ── Legacy fallback: b64 JSON endpoint (older Worker deploy safety net) ──
+        try:
             r = await c.post(f"{CF_WORKER_URL}/tg-senddoc", json=data, timeout=60)
-            logger.info(f"[sendDoc] CF primary responded in {time.monotonic()-_sd_t0:.1f}s (file={len(file_bytes)}B)")
+            logger.info(f"[sendDoc] CF b64-primary responded in {time.monotonic()-_sd_t0:.1f}s (file={len(file_bytes)}B)")
             result = _parse_cf_resp(r, "CF primary")
             if result.get("ok"): return result
             _err_desc = result.get("description") or result.get("error") or ""
