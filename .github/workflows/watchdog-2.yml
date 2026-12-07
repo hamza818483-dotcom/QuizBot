@@ -1,8 +1,10 @@
 name: Watchdog 2 (8min)
 
 on:
-  schedule:
-    - cron: '*/8 * * * *'
+  # schedule disabled 2026-12-07 — duplicate of watchdog-1.yml (same HF
+  # ping check, different interval). Kept manual-trigger only to save
+  # Actions minutes.
+  # - cron: '*/8 * * * *'
   workflow_dispatch:
 
 jobs:

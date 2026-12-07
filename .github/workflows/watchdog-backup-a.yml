@@ -1,8 +1,10 @@
 name: Watchdog Backup A (6min)
 
 on:
-  schedule:
-    - cron: '*/6 * * * *'
+  # schedule disabled 2026-12-07 — duplicate of watchdog-1.yml (same HF
+  # ping check, different interval). Kept manual-trigger only to save
+  # Actions minutes.
+  # - cron: '*/6 * * * *'
   workflow_dispatch:
 
 jobs:

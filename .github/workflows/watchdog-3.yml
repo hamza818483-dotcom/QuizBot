@@ -1,8 +1,10 @@
 name: Watchdog 3 (13min)
 
 on:
-  schedule:
-    - cron: '*/13 * * * *'
+  # schedule disabled 2026-12-07 — duplicate of watchdog-1.yml (same HF
+  # ping check, different interval). Kept manual-trigger only to save
+  # Actions minutes.
+  # - cron: '*/13 * * * *'
   workflow_dispatch:
 
 jobs:
