@@ -25,6 +25,7 @@
 # ============================================================
 
 import os
+import html
 import io
 import asyncio
 import tempfile
@@ -1535,6 +1536,14 @@ async def notify_owner(text: str, job_key: str = None):
     per step. Without job_key, behaves exactly as before (one-off message)."""
     if not OWNER_ID:
         return
+    # BUGFIX (2026-12-07): callers often embed raw exception text here, which
+    # can itself contain a raw HTML error page (e.g. a Cloudflare 503 page
+    # body: "<!DOCTYPE html>...") when the failure being reported was a
+    # non-JSON proxy response. Since this message is sent with parse_mode
+    # HTML, an unescaped "<!doctype" (or any stray tag) makes Telegram's own
+    # HTML parser reject the alert itself ("can't parse entities"), silently
+    # swallowing the very error we were trying to report. Escape first.
+    text = html.escape(text)
     if not job_key:
         await send_msg(OWNER_ID, f"🔔 <b>ATLAS BOT Alert</b>\n\n{text}")
         return
