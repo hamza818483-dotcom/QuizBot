@@ -596,23 +596,40 @@ async function r2Put(request, env) {
 // D1 KEY-VALUE STORE
 // ============================================================
 async function d1Set(request) {
-  try {
-    const body = await request.json();
-    const key = body.key;
-    const value = JSON.stringify(body.value);
-    const ttl = body.ttl || 86400;
-    await DB.prepare(
-      "INSERT OR REPLACE INTO kv_store (key, value, expires_at) VALUES (?1, ?2, ?3)"
-    ).bind(key, value, Math.floor(Date.now() / 1000) + ttl).run();
-    return jsonResp({ ok: true });
-  } catch (e) {
-    // 2026-11-25: bare e.message often came back empty/unhelpful on D1
-    // errors (busy/lock/quota), leaving the bot's logs with only a status
-    // code and no way to tell WHY -- include name + message + a short
-    // stack so repeated 500s are actually debuggable from the bot side.
-    return jsonResp({ ok: false, error: `${e.name || "Error"}: ${e.message || e}`,
-      detail: (e.stack || "").split("\n").slice(0, 3).join(" | ") }, 500);
+  const body = await request.json();
+  const key = body.key;
+  const value = JSON.stringify(body.value);
+  const ttl = body.ttl || 86400;
+  const expiresAt = Math.floor(Date.now() / 1000) + ttl;
+  // 2026-12-07: concurrent writes under load were hitting D1 lock/busy
+  // errors, which also cascaded into sendMessage failures happening in
+  // the same window. Retry a few times with backoff before giving up.
+  const MAX_ATTEMPTS = 4;
+  let lastErr;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      await DB.prepare(
+        "INSERT OR REPLACE INTO kv_store (key, value, expires_at) VALUES (?1, ?2, ?3)"
+      ).bind(key, value, expiresAt).run();
+      return jsonResp({ ok: true });
+    } catch (e) {
+      lastErr = e;
+      const msg = (e.message || "").toLowerCase();
+      const isBusy = msg.includes("busy") || msg.includes("lock") || msg.includes("conflict");
+      if (isBusy && attempt < MAX_ATTEMPTS) {
+        await new Promise(r => setTimeout(r, 50 * Math.pow(2, attempt - 1)));
+        continue;
+      }
+      break;
+    }
   }
+  // 2026-11-25: bare e.message often came back empty/unhelpful on D1
+  // errors (busy/lock/quota), leaving the bot's logs with only a status
+  // code and no way to tell WHY -- include name + message + a short
+  // stack so repeated 500s are actually debuggable from the bot side.
+  const e = lastErr;
+  return jsonResp({ ok: false, error: `${e.name || "Error"}: ${e.message || e}`,
+    detail: (e.stack || "").split("\n").slice(0, 3).join(" | ") }, 500);
 }
 
 async function d1Get(request) {

@@ -761,7 +761,16 @@ async def _tg_post_inner(method: str, data: dict) -> dict:
             try:
                 client = await _get_shared_http_client()
                 r = await client.post(f"{TG_API}/{method}", json=data, timeout=_proxy_timeout)
-                result = r.json()
+                try:
+                    result = r.json()
+                except Exception:
+                    # Proxy returned non-JSON (e.g. an HTML error page during
+                    # a CF Worker outage) — don't let JSONDecodeError masquerade
+                    # as a parse-entities bug. Treat as a transient proxy failure.
+                    logger.warning(f"[TG] {method} proxy returned non-JSON body (status {r.status_code}), snippet: {r.text[:120]!r}")
+                    if _proxy_attempt == 0:
+                        continue
+                    return None, False
                 if result.get("ok"):
                     return result, True
                 desc = (result.get("description") or "")
@@ -800,7 +809,11 @@ async def _tg_post_inner(method: str, data: dict) -> dict:
             alt_api = f"{CF_WORKER_URL_2}/tg-proxy"
             client = await _get_shared_http_client()
             r = await client.post(f"{alt_api}/{method}", json=data, timeout=_proxy_timeout)
-            result = r.json()
+            try:
+                result = r.json()
+            except Exception:
+                logger.warning(f"[TG] {method} secondary proxy returned non-JSON body (status {r.status_code}), snippet: {r.text[:120]!r}")
+                return None, False
             if result.get("ok"):
                 return result, True
             desc = (result.get("description") or "")
