@@ -15209,6 +15209,7 @@ async def handle_dwm_command(msg: dict):
     _DWM_PEEK_DISK_THRESHOLD = 35 * 1024 * 1024  # ~35MB
     _dwm_peek_size = reply["document"].get("file_size", 0)
     _dwm_peek_disk_path = None
+    pdf_bytes_peek = None  # stays None on the disk-path branch; task re-downloads via file_id in that case
     try:
         import pikepdf as _pikepdf
         if _dwm_peek_size and _dwm_peek_size > _DWM_PEEK_DISK_THRESHOLD:
