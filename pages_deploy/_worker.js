@@ -383,7 +383,6 @@ async function initDB() {
       "CREATE TABLE IF NOT EXISTS quiz_leaderboard (quiz_id TEXT, user_id INTEGER, user_name TEXT, score TEXT, right_count INTEGER, total INTEGER, updated_at INTEGER, PRIMARY KEY (quiz_id, user_id))",
       "CREATE TABLE IF NOT EXISTS quiz_settings (id INTEGER PRIMARY KEY DEFAULT 1, tag TEXT DEFAULT '', exp_footer TEXT DEFAULT '')",
       "CREATE TABLE IF NOT EXISTS quiz_sessions (key TEXT PRIMARY KEY, data TEXT, updated_at INTEGER)",
-      "CREATE TABLE IF NOT EXISTS kv_store (key TEXT PRIMARY KEY, value TEXT)",
       "CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)",
       "CREATE TABLE IF NOT EXISTS bot_users (user_id INTEGER PRIMARY KEY, user_name TEXT, first_seen INTEGER, last_seen INTEGER)",
       "CREATE TABLE IF NOT EXISTS channels (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT, title TEXT)",
@@ -621,6 +620,15 @@ async function d1Set(request) {
       lastErr = e;
       const msg = (e.message || "").toLowerCase();
       const isBusy = msg.includes("busy") || msg.includes("lock") || msg.includes("conflict");
+      // 2026-12-08: a stale kv_store table (created pre-migration without
+      // expires_at) throws "no column named expires_at" / "NOT NULL
+      // constraint failed" here forever, on every single call, not just
+      // under load. Self-heal once by adding the missing column, then retry.
+      const isMissingCol = msg.includes("no column") || msg.includes("no such column");
+      if (isMissingCol) {
+        try { await DB.exec("ALTER TABLE kv_store ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0"); } catch (_) {}
+        continue;
+      }
       if (isBusy && attempt < MAX_ATTEMPTS) {
         await new Promise(r => setTimeout(r, 50 * Math.pow(2, attempt - 1)));
         continue;
