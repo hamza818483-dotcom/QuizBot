@@ -3792,9 +3792,9 @@ def remove_watermark_from_pdf_paged(pdf_bytes: bytes, watermark_text: str = None
                 page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
 
         if not has_text and page.get_images():
-            # Baked/scanned watermark on this page specifically -- clean the
-            # pixels in place rather than rebuilding the whole document, so
-            # every other (untouched) page's bytes stay exactly as they were.
+            # Fully image-only (scanned) page -- clean the pixels in place
+            # rather than rebuilding the whole document, so every other
+            # (untouched) page's bytes stay exactly as they were.
             # RAM safety: lower dpi automatically once the job is large, so
             # per-page decoded-bitmap peak stays bounded regardless of how
             # many total pages are in the run.
@@ -3810,11 +3810,39 @@ def remove_watermark_from_pdf_paged(pdf_bytes: bytes, watermark_text: str = None
                 cleaned_png = None
             except Exception as be:
                 logger.warning(f"[DeWatermark/paged] baked-cleanup failed p{pno+1}: {be}")
-            # Free the just-decoded bitmap(s) immediately instead of
-            # waiting for the whole-document loop to finish -- this is
-            # the main RAM-spike source (numpy/OpenCV + PIL buffers per
-            # page), so collecting now keeps peak usage flat across a
-            # long multi-page run rather than growing with page count.
+            import gc as _gc
+            _gc.collect()
+        elif has_text and page.get_images(full=True):
+            # BUGFIX (2026-12-08): this branch used to not exist at all --
+            # only fully image-only pages got baked-watermark cleanup, so
+            # generic /dwm (no watermark_text arg) did NOTHING visible on
+            # any page that also has real body text, which is the common
+            # case (actual document content + a background/baked watermark
+            # image). Stage A above only catches low-alpha ExtGState
+            # watermarks, and the earlier text-search redaction needs an
+            # explicit watermark_text string -- neither fires here.
+            # Clean each embedded image XObject's OWN pixels directly and
+            # swap it back in via replace_image (same bbox/rotation/z-order,
+            # page layout untouched) -- never rasterize the whole page,
+            # which would bake the vector text into a flat image and make
+            # it unselectable/unsearchable.
+            try:
+                for img_info in page.get_images(full=True):
+                    xref = img_info[0]
+                    try:
+                        pix = fitz.Pixmap(doc, xref)
+                        if pix.n - pix.alpha >= 4:  # CMYK etc -> convert to RGB first
+                            pix = fitz.Pixmap(fitz.csRGB, pix)
+                        png_bytes = pix.tobytes("png")
+                        pix = None
+                        cleaned_png = _desaturate_watermark_tint(png_bytes)
+                        png_bytes = None
+                        page.replace_image(xref, stream=cleaned_png)
+                        cleaned_png = None
+                    except Exception as ie:
+                        logger.warning(f"[DeWatermark/paged] xobject clean skipped p{pno+1} xref{xref}: {ie}")
+            except Exception as be:
+                logger.warning(f"[DeWatermark/paged] mixed-page baked-cleanup failed p{pno+1}: {be}")
             import gc as _gc
             _gc.collect()
 
