@@ -41078,12 +41078,48 @@ async def handle_merge_command(msg: dict):
                 out_buf = _io.BytesIO()
                 writer.write(out_buf)
                 merged_pdf_bytes = out_buf.getvalue()
-                await send_document(chat_id, merged_pdf_bytes,
-                    f"merged_{len(pdf_file_ids)}files_{total_pages}pages.pdf",
-                    caption=f"✅ Merged: {len(pdf_file_ids)} PDF, মোট {total_pages} page",
-                    mime_type="application/pdf")
-                if status_id:
-                    await edit_msg(chat_id, status_id, "✅ PDF merge সম্পন্ন!")
+                out_name = f"merged_{len(pdf_file_ids)}files_{total_pages}pages.pdf"
+                caption = f"✅ Merged: {len(pdf_file_ids)} PDF, মোট {total_pages} page"
+                out_size = len(merged_pdf_bytes)
+                TG_BOT_UPLOAD_LIMIT = 50 * 1024 * 1024  # 50MB
+
+                # /cut-এর মতো same relay-group fallback: >50MB হলে direct DM
+                # sendDocument fail করবে (Bot API hard cap) -- bot+user উভয়ই
+                # member থাকা RELAY_GROUP_CHAT_ID তে আগে পাঠিয়ে, তারপর সেটা
+                # user এর DM-এ forward করা হয়। (send_document নিজেও userbot
+                # fallback try করে, কিন্তু userbot unavailable হলে এটা backup।)
+                if out_size > TG_BOT_UPLOAD_LIMIT and RELAY_GROUP_CHAT_ID and chat_id != RELAY_GROUP_CHAT_ID:
+                    if status_id:
+                        await edit_msg(chat_id, status_id, "⏳ ফাইল 50MB+ — relay group দিয়ে পাঠানো হচ্ছে...")
+                    relay_res = await send_document(RELAY_GROUP_CHAT_ID, merged_pdf_bytes, out_name, caption=caption)
+                    if not relay_res.get("ok"):
+                        err = relay_res.get("error") or relay_res.get("description") or "unknown error"
+                        logger.error(f"[Merge] relay group send_document failed: {err}")
+                        if status_id:
+                            await edit_msg(chat_id, status_id, f"❌ Relay group এ পাঠাতে ব্যর্থ: {err}")
+                    else:
+                        relay_msg_id = relay_res.get("result", {}).get("message_id")
+                        fwd_res = await tg_post("forwardMessage", {
+                            "chat_id": chat_id,
+                            "from_chat_id": RELAY_GROUP_CHAT_ID,
+                            "message_id": relay_msg_id,
+                        })
+                        if not fwd_res.get("ok"):
+                            err = fwd_res.get("error") or fwd_res.get("description") or "unknown error"
+                            logger.error(f"[Merge] forwardMessage to DM failed: {err}")
+                            if status_id:
+                                await edit_msg(chat_id, status_id, f"❌ DM এ forward করতে ব্যর্থ: {err}\n(Group এ ফাইলটা আছে)")
+                        elif status_id:
+                            await edit_msg(chat_id, status_id, "✅ সম্পন্ন! (50MB+ হওয়ায় relay group হয়ে পাঠানো হয়েছে)")
+                elif out_size > TG_BOT_UPLOAD_LIMIT and not RELAY_GROUP_CHAT_ID:
+                    logger.error("[Merge] output >50MB but RELAY_GROUP_CHAT_ID/CHAT_ID env var not set")
+                    if status_id:
+                        await edit_msg(chat_id, status_id, "❌ ফাইল 50MB+ কিন্তু relay group configure করা নেই (CHAT_ID env var)।")
+                else:
+                    await send_document(chat_id, merged_pdf_bytes, out_name,
+                        caption=caption, mime_type="application/pdf")
+                    if status_id:
+                        await edit_msg(chat_id, status_id, "✅ PDF merge সম্পন্ন!")
             except Exception as e:
                 logger.error(f"[Merge] PDF merge failed: {e}")
                 if status_id:
