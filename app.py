@@ -41007,7 +41007,17 @@ async def handle_merge_command(msg: dict):
             await sb_exec(lambda: sb.table("quiz_sessions").delete().eq("key", f"merge_{uid}").execute())
 
         if pdf_file_ids:
-            status = await send_msg(chat_id, f"⏳ {len(pdf_file_ids)}টা PDF merge হচ্ছে...")
+            n_files = len(pdf_file_ids)
+
+            def _merge_bar(done_n):
+                pct = int(done_n * 100 / n_files) if n_files else 0
+                filled = pct // 10
+                return "█" * filled + "░" * (10 - filled), pct
+
+            bar0, pct0 = _merge_bar(0)
+            status = await send_msg(chat_id,
+                f"⏳ {n_files}টা PDF merge হচ্ছে...\n"
+                f"📥 Download: 0/{n_files}\n[{bar0} {pct0}%]")
             status_id = status.get("result", {}).get("message_id")
             try:
                 from pypdf import PdfReader, PdfWriter
@@ -41017,7 +41027,15 @@ async def handle_merge_command(msg: dict):
                 # file_ids ধারাবাহিকভাবে user যে order এ পাঠিয়েছে সেই order-এই
                 # আসে (append হয় প্রতিটা /merge reply-তে) -- এই loop সেই order
                 # অক্ষুণ্ণ রেখে page যোগ করে, তাই merge করা PDF-এ serial ঠিক থাকে।
-                for fid in pdf_file_ids:
+                for _idx, fid in enumerate(pdf_file_ids, 1):
+                    if status_id:
+                        bar, pct = _merge_bar(_idx - 1)
+                        try:
+                            await edit_msg(chat_id, status_id,
+                                f"⏳ {n_files}টা PDF merge হচ্ছে...\n"
+                                f"📥 Download: {_idx}/{n_files} নং ফাইল...\n[{bar} {pct}%]")
+                        except Exception:
+                            pass
                     pdf_bytes = await download_tg_file(fid)
                     reader = PdfReader(_io.BytesIO(pdf_bytes))
                     for page in reader.pages:
@@ -41045,6 +41063,18 @@ async def handle_merge_command(msg: dict):
                         except Exception:
                             pass
                     total_pages += len(reader.pages)
+                    if status_id:
+                        bar, pct = _merge_bar(_idx)
+                        try:
+                            await edit_msg(chat_id, status_id,
+                                f"⏳ {n_files}টা PDF merge হচ্ছে...\n"
+                                f"📥 Download: {_idx}/{n_files} ✅ ({total_pages} পাতা যোগ হলো)\n[{bar} {pct}%]")
+                        except Exception:
+                            pass
+                if status_id:
+                    await edit_msg(chat_id, status_id,
+                        f"✅ সব ফাইল download সম্পন্ন! মোট {total_pages} পাতা\n"
+                        f"⏳ PDF লেখা হচ্ছে ও পাঠানো হচ্ছে...")
                 out_buf = _io.BytesIO()
                 writer.write(out_buf)
                 merged_pdf_bytes = out_buf.getvalue()
