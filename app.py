@@ -41587,6 +41587,17 @@ async def process_update(update: dict):
         if "message" in update:
             uid = update["message"].get("from", {}).get("id")
             _msg = update.get("message", {})
+            # ATLAS discussion group (@atlasdiscussion): kew / diye command
+            # dile message auto delete (user 2026-12-14). Bot admin thaklei
+            # delete hobe; command process hobe na.
+            if (_msg.get("chat", {}).get("id") == -1002291623636
+                    and (_msg.get("text") or "").strip().startswith("/")
+                    and not _msg.get("from", {}).get("is_bot")):
+                await tg_post("deleteMessage", {
+                    "chat_id": -1002291623636,
+                    "message_id": _msg.get("message_id"),
+                })
+                return
             if _msg.get("document"):
                 _spawn_task(_cache_doc_metadata(_msg))
             _txt_check = (_msg.get("text") or "").strip()
