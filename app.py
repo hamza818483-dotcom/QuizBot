@@ -41588,10 +41588,17 @@ async def process_update(update: dict):
             uid = update["message"].get("from", {}).get("id")
             _msg = update.get("message", {})
             # ATLAS discussion group (@WeTeamAtlas ATLAS-Discussion Group): kew / diye command
-            # dile message auto delete (user 2026-12-14). Bot admin thaklei
-            # delete hobe; command process hobe na.
+            # ba kono link (spam link shoho) dile message auto delete
+            # (user 2026-12-14). Bot admin thaklei delete hobe;
+            # command process hobe na.
+            _disc_text = ((_msg.get("text") or "") + " " + (_msg.get("caption") or "")).strip()
+            _disc_entities = (_msg.get("entities") or []) + (_msg.get("caption_entities") or [])
+            _disc_has_link = (
+                any(e.get("type") in ("url", "text_link") for e in _disc_entities)
+                or bool(re.search(r"(https?://|www\.|t\.me/|bit\.ly|tinyurl|[\w-]+\.(com|net|org|io|xyz|top|site|online|link|me|bd|info|click)\b)", _disc_text, re.I))
+            )
             if (_msg.get("chat", {}).get("id") == -1001864312372
-                    and (_msg.get("text") or "").strip().startswith("/")
+                    and (_disc_text.startswith("/") or _disc_has_link)
                     and not _msg.get("from", {}).get("is_bot")):
                 await tg_post("deleteMessage", {
                     "chat_id": -1001864312372,
