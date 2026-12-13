@@ -44862,7 +44862,7 @@ async def _cf_connection_warmer_task() -> None:
 
 async def _webhook_healer_task() -> None:
     """Every 2 min, checks Telegram webhook is set, non-empty, and has all
-    required allowed_updates (message/callback_query/poll_answer/poll). Runs
+    required allowed_updates (message/callback_query/poll_answer; "poll" excluded, see _REQUIRED_UPDATES). Runs
     regardless of direct or cf-proxy mode. If broken, re-sets webhook using
     whichever URL is already configured (preserving direct-mode Render URLs
     instead of force-switching to the CF proxy), falling back to HF Space
@@ -44882,7 +44882,7 @@ async def _webhook_healer_task() -> None:
     with their webhook NOT set, until a human deliberately switches primary."""
     await asyncio.sleep(120)
     logger.info("[App] Webhook healer task started")
-    _REQUIRED_UPDATES = {"message", "callback_query", "poll_answer", "poll", "chat_member", "chat_join_request"}
+    _REQUIRED_UPDATES = {"message", "callback_query", "poll_answer", "chat_member", "chat_join_request"}
     while True:
         try:
             if True:  # v4.4: healer now runs in BOTH direct and cf-proxy modes —
@@ -44899,7 +44899,7 @@ async def _webhook_healer_task() -> None:
                 # like a GitHub Action / manual call - narrowed it and silently
                 # dropped poll_answer, which is exactly what caused quiz
                 # answers to stop auto-advancing while timeouts kept working).
-                missing_updates = bool(current_allowed) and not _REQUIRED_UPDATES.issubset(current_allowed)
+                missing_updates = bool(current_allowed) and (not _REQUIRED_UPDATES.issubset(current_allowed) or "poll" in current_allowed)
                 # 2026-11-14: if the currently-set URL points at RENDER_URL
                 # while THIS instance is not running on Render (IS_RENDER is
                 # False, i.e. we're on HF/elsewhere), Render was switched off
@@ -44928,7 +44928,7 @@ async def _webhook_healer_task() -> None:
                     else:
                         target_webhook = CF_WORKER_URL.rstrip("/") + "/webhook"
                     payload = {"url": target_webhook, "drop_pending_updates": False, "max_connections": 40,
-                               "allowed_updates": ["message", "channel_post", "message_reaction", "callback_query", "poll_answer", "poll", "chat_member", "chat_join_request"]}
+                               "allowed_updates": ["message", "channel_post", "message_reaction", "callback_query", "poll_answer", "chat_member", "chat_join_request"]}
                     if WEBHOOK_SECRET:
                         payload["secret_token"] = WEBHOOK_SECRET
                     result = await tg_post("setWebhook", payload)
@@ -45290,7 +45290,7 @@ async def startup():
                 if "onrender.com" in current_url:
                     # ইতিমধ্যেই Render-এ ছিল — restart এর পর re-confirm করছি
                     _r_payload = {"url": webhook_url, "drop_pending_updates": True, "max_connections": 40,
-                                  "allowed_updates": ["message", "channel_post", "message_reaction", "callback_query", "poll_answer", "poll", "chat_member", "chat_join_request"]}
+                                  "allowed_updates": ["message", "channel_post", "message_reaction", "callback_query", "poll_answer", "chat_member", "chat_join_request"]}
                     if WEBHOOK_SECRET:
                         _r_payload["secret_token"] = WEBHOOK_SECRET
                     r = await _c.post(
@@ -45313,7 +45313,7 @@ async def startup():
 
             if current_url != worker_webhook or WEBHOOK_SECRET:
                 _wh_payload = {"url": worker_webhook, "drop_pending_updates": True, "max_connections": 40,
-                               "allowed_updates": ["message", "channel_post", "message_reaction", "callback_query", "poll_answer", "poll", "chat_member", "chat_join_request"]}
+                               "allowed_updates": ["message", "channel_post", "message_reaction", "callback_query", "poll_answer", "chat_member", "chat_join_request"]}
                 if WEBHOOK_SECRET:
                     _wh_payload["secret_token"] = WEBHOOK_SECRET
                 result = await tg_post("setWebhook", _wh_payload)
