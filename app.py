@@ -153,6 +153,9 @@ from core import (
     BD_TZ,
 )
 
+# Gift Game: join + confirm = winner, auto gift inbox-e (admin /giftadmin theke gift choose/set)
+from gift_module import handle_gift, handle_gift_admin, handle_gift_callback, handle_gift_pending_text
+
 # chorcha.net mhtml/html → Premium PDF (Question Bank converter)
 from chorcha_parser import parse_chorcha_file
 from chorcha_pdf import build_chorcha_pdf_html
@@ -9212,6 +9215,7 @@ async def handle_start(msg: dict):
             f"🌟 <b>স্বাগতম {uname}..!</b>\n\n"
             "🚀 <b>ATLAS MCQ Bot</b> এ আপনাকে স্বাগতম!\n\n"
             "📚 <b>তোমার জন্য available commands:</b>\n\n"
+            "🎁 <code>/gift</code> — Gift Game খেলে Winner হয়ে gift নাও\n"
             "🔖 <code>/bm</code> — Bookmark করা PDF বানাও (Practice Sheet)\n"
             "🎯 <code>/bmexam</code> — Bookmark MCQ থেকে Quiz দাও\n"
             "📸 <code>/pdfc</code> — একাধিক Image → একটা PDF বানাও\n"
@@ -41792,6 +41796,8 @@ async def set_bot_commands(notify_chat_id: int = None):
         {"command": "watermark", "description": "PDF-এ watermark বসাও"},
         {"command": "convert", "description": "Quiz → CSV export করো"},
         {"command": "error", "description": "সাম্প্রতিক bot error দেখো"},
+        {"command": "giftadmin", "description": "🎁 Gift Game admin panel (gift choose/set)"},
+        {"command": "gift", "description": "🎁 Gift Game খেলো"},
     ]
 
     # ---- USER command list (everything a regular user can actually use) ----
@@ -41803,6 +41809,7 @@ async def set_bot_commands(notify_chat_id: int = None):
         {"command": "pdfc", "description": "📸 একাধিক Image → PDF বানান"},
         {"command": "done", "description": "✅ Image collection শেষ করো"},
         {"command": "cancel", "description": "❌ চলমান কাজ বাতিল করো"},
+        {"command": "gift", "description": "🎁 Gift Game খেলে gift নাও"},
     ]
 
     r_default = await tg_post("setMyCommands", {
@@ -41867,6 +41874,10 @@ async def handle_message(msg: dict):
     # এই ২টা network round-trip বাদ পড়ে (fire-and-forget)
     _spawn_task(db_track_user(uid, uname))
     is_auth = await db_is_owner_or_admin(uid)
+
+    # Gift admin panel: gift choose korar por admin-er porer text = gift content
+    if is_private and await handle_gift_pending_text(msg):
+        return
 
     # Combo /wm + /h + /f (multi-line, single reply-to-PDF message): user can
     # send all three commands in one message (each on its own line) while
@@ -42099,6 +42110,12 @@ async def handle_message(msg: dict):
         return
     if text.startswith("/merge"):
         await handle_merge_command(msg)
+        return
+    if text == "/start gift" or text == "/gift":
+        await handle_gift(msg)
+        return
+    if text.startswith("/giftadmin") or text.startswith("/setgift"):
+        await handle_gift_admin(msg)
         return
     if text == "/start":
         await handle_start(msg)
@@ -43277,6 +43294,9 @@ async def handle_callback(query: dict):
     uname = user.get("username") or user.get("first_name", "User")
     await tg_post("answerCallbackQuery", {"callback_query_id": query["id"]})
     try:
+        if data.startswith("gift"):
+            await handle_gift_callback(query)
+            return
         if data.startswith("imgmcq_"):
             _spawn_task(handle_imgmcq_callback(query))
             return
