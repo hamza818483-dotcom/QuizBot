@@ -1495,7 +1495,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
         # summary (csv_get_multi_exam_master_summary) at the very end,
         # covering every exam's topics/links together.
         try:
-            is_admin, admin_err = await _check_bot_admin(channel_id)
+            is_admin, admin_err = (True, "") if _is_owner_dm(channel_id) else await _check_bot_admin(channel_id)
             if not is_admin:
                 job["status"] = "error"
                 job["error"] = admin_err
@@ -1709,7 +1709,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
         # When exam_groups is absent, behaves exactly as before (single
         # exam, `batches`/`exam_title`/`subject` used directly).
         try:
-            is_admin, admin_err = await _check_bot_admin(channel_id)
+            is_admin, admin_err = (True, "") if _is_owner_dm(channel_id) else await _check_bot_admin(channel_id)
             if not is_admin:
                 job["status"] = "error"
                 job["error"] = admin_err
@@ -1945,7 +1945,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                     _part_msg_ids.append(_this_msg_id)
                     # EVERY part gets pinned now (not just the first) -- each
                     # one is a standalone post the student may land on first.
-                    _pok, _pdesc = await _lms_pin_main_post(channel_id, _this_msg_id)
+                    _pok, _pdesc = (True, "") if _is_owner_dm(channel_id) else await _lms_pin_main_post(channel_id, _this_msg_id)
                     if not _pok:
                         _pin_fail_count += 1
                         logger.warning(f"[LMS-Send-Links] part {_i + 1}/{_n} pin failed: {_pdesc}")
@@ -1984,7 +1984,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                     if _sum_r.get("ok"):
                         _sum_msg_id = _sum_r.get("result", {}).get("message_id")
                         if _sum_msg_id:
-                            _spok, _spdesc = await _lms_pin_main_post(channel_id, _sum_msg_id)
+                            _spok, _spdesc = (True, "") if _is_owner_dm(channel_id) else await _lms_pin_main_post(channel_id, _sum_msg_id)
                             if not _spok:
                                 logger.warning(f"[LMS-Send-Links] summary post pin failed: {_spdesc}")
                     else:
@@ -2007,7 +2007,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
         return
 
     try:
-        is_admin, admin_err = await _check_bot_admin(channel_id)
+        is_admin, admin_err = (True, "") if _is_owner_dm(channel_id) else await _check_bot_admin(channel_id)
         if not is_admin:
             job["status"] = "error"
             job["error"] = admin_err
@@ -2397,6 +2397,10 @@ async def lms_send_channel(request: Request):
         return JSONResponse({"error": "unauthorized"}, status_code=403)
 
     channel_id = str(data.get("channel_id") or "").strip()
+    # Mood 7: "owner_dm" sentinel from LMS -> owner's Bot DM, no channel/group.
+    if channel_id == "owner_dm":
+        channel_id = str(OWNER_ID)
+        data["thread_id"] = None
     thread_id = data.get("thread_id")
     thread_id = int(thread_id) if thread_id else None
     batches = data.get("batches") or []
@@ -2518,7 +2522,7 @@ async def _run_lms_pagewise_send_job(job_id: str, channel_id: str, thread_id: in
         )
 
     try:
-        is_admin, admin_err = await _check_bot_admin(channel_id)
+        is_admin, admin_err = (True, "") if _is_owner_dm(channel_id) else await _check_bot_admin(channel_id)
         if not is_admin:
             job["status"] = "error"
             job["error"] = admin_err
@@ -11950,6 +11954,11 @@ async def _get_chat_type(channel_id) -> str:
         return r["result"].get("type", "")
     return ""
 
+def _is_owner_dm(channel_id) -> bool:
+    """Mood 7 (Bot DM): target is the owner's private chat with the bot.
+    No channel/group admin check or pinning applies there."""
+    return str(channel_id).strip() == str(OWNER_ID)
+
 async def _check_bot_admin(channel_id) -> tuple:
     """
     Bot ওই channel/group-এ admin কিনা check করে।
@@ -14322,7 +14331,7 @@ async def _process_csv_to_channel_impl(cache_id: str, channel_id: str,
     thread_id = session.get("inline_topic_id") or None  # group topic/thread ID
 
     # Bot admin check — সব কিছুর আগে
-    is_admin, admin_err = await _check_bot_admin(channel_id)
+    is_admin, admin_err = (True, "") if _is_owner_dm(channel_id) else await _check_bot_admin(channel_id)
     if not is_admin:
         await send_msg(chat_id, admin_err)
         return
