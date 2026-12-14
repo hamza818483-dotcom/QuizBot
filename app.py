@@ -1535,6 +1535,18 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
             # then live-edited after every exam's batches finish — same
             # pattern as the single-exam path's _live_master_summary_text.
             master_msg_id = None
+            # Full Exam quiz link per exam (topicwise sob MCQ ek cache-e),
+            # summary box-er Full Exam title-e embedded hobe.
+            g_full_quiz_links = {}
+            for _gi, _gg in enumerate(exam_groups):
+                _g_all = [m for b in (_gg.get("batches") or []) for m in (b.get("mcqs") or [])]
+                if _g_all:
+                    try:
+                        _fcid = gen_session_id()
+                        await db_save_mcq_cache(_fcid, _fcid, 0, (_gg.get("exam_title") or "MCQ"), _g_all, channel_id=channel_id)
+                        g_full_quiz_links[_gi] = f"https://t.me/{bot_un}?start=pdf_{_fcid}"
+                    except Exception as e:
+                        logger.warning(f"[LMS-Send-Multi] full-exam cache failed: {e}")
 
             def _live_multi_summary_text() -> str:
                 pending_entries = list(exam_entries)
@@ -1542,7 +1554,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                     gg = exam_groups[gi]
                     gg_batches = [b for b in (gg.get("batches") or []) if b.get("mcqs")]
                     gg_total = sum(len(b.get("mcqs") or []) for b in gg_batches)
-                    pending_entries.append((gg.get("exam_title") or "MCQ", gg.get("subject") or "", gg_total, len(gg_batches), []))
+                    pending_entries.append((gg.get("exam_title") or "MCQ", gg.get("subject") or "", gg_total, len(gg_batches), [], g_full_quiz_links.get(gi, "")))
                 return csv_get_multi_exam_master_summary(pending_entries, show_website_link=False)
 
             try:
@@ -1631,7 +1643,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                     except Exception as e:
                         logger.warning(f"[LMS-Send-Multi] exam '{g_title}' merged PDF generation failed: {e}")
 
-                exam_entries.append((g_title, g_subject, g_sent, len(g_batch_links), g_batch_links))
+                exam_entries.append((g_title, g_subject, g_sent, len(g_batch_links), g_batch_links, g_full_quiz_links.get(g_idx, "")))
                 if master_msg_id:
                     try:
                         await edit_msg(channel_id, master_msg_id, _live_multi_summary_text())
@@ -1743,11 +1755,12 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
             total_mcq = 0
             total_topics = 0
             section_texts = []
+            exam_units = []
             for g in groups:
                 g_batches = [b for b in (g.get("batches") or []) if b.get("mcqs")]
                 g_title = (g.get("exam_title") or "MCQ").strip()
                 g_subject = (g.get("subject") or "").strip()
-                blocks = []
+                blocks = []  # topic chunks, ek exam-er ek box-e jabe
                 _serial = 0
                 for batch in g_batches:
                     topic = (batch.get("topic") or "Special MCQ By ATLAS").strip()
@@ -1764,32 +1777,26 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                     if website_only:
                         exam_link = f"{GH_PAGES_EXAM_URL}?id={cache_id}"
                         quote_body = (
-                            f"<b>{_serial}. {_html_escape(topic)}</b>\n"
-                            f"📌 মোট MCQ: {len(mcqs)}\n"
-                            f"───────────\n"
-                            f"<a href=\"{exam_link}\"><b>🌐 Website Exam</b></a>"
+                            f'{_serial}. <a href="{exam_link}"><b>{_html_escape(topic)}</b></a> ({len(mcqs)})\n'
+                            f'   <a href="{exam_link}">🌐 Website Exam</a>'
                         )
                     elif poll_quiz_pdf_only:
                         quote_body = (
-                            f"<b>{_serial}. {_html_escape(topic)}</b>\n"
-                            f"📌 মোট MCQ: {len(mcqs)}\n"
-                            f"───────────\n"
-                            f"<a href=\"{poll_link}\"><b>🔰 Poll Practice</b></a>"
+                            f'{_serial}. <a href="{quiz_link}"><b>{_html_escape(topic)}</b></a> ({len(mcqs)})\n'
+                            f'   <a href="{poll_link}">🔰 Poll Practice</a>'
                             f"   "
-                            f"<a href=\"{quiz_link}\"><b>🔗 Quiz Solve</b></a>\n"
-                            f"───────────\n"
-                            f"<a href=\"{pdf_link}\"><b>📄 Premium PDF</b></a>"
+                            f'<a href="{quiz_link}">🔗 Quiz Solve</a>'
+                            f"   "
+                            f'<a href="{pdf_link}">📄 Premium PDF</a>'
                         )
                     elif links_variant == "links_only":
                         # Mood 2: ONLY Poll Practice, Quiz Solve -- no Website
                         # Exam, no Rapid Practice, no Premium PDF.
                         quote_body = (
-                            f"<b>{_serial}. {_html_escape(topic)}</b>\n"
-                            f"📌 মোট MCQ: {len(mcqs)}\n"
-                            f"───────────\n"
-                            f"<a href=\"{poll_link}\"><b>🔰 Poll Practice</b></a>"
+                            f'{_serial}. <a href="{quiz_link}"><b>{_html_escape(topic)}</b></a> ({len(mcqs)})\n'
+                            f'   <a href="{poll_link}">🔰 Poll Practice</a>'
                             f"   "
-                            f"<a href=\"{quiz_link}\"><b>🔗 Quiz Solve</b></a>"
+                            f'<a href="{quiz_link}">🔗 Quiz Solve</a>'
                         )
                     elif links_variant == "website_rapid":
                         # Mood 6: ONLY Website Exam + Rapid Practice Game --
@@ -1797,12 +1804,10 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                         exam_link = f"{GH_PAGES_EXAM_URL}?id={cache_id}"
                         quick_link = f"{GH_PAGES_QUICK_URL}?id={cache_id}"
                         quote_body = (
-                            f"<b>{_serial}. {_html_escape(topic)}</b>\n"
-                            f"📌 মোট MCQ: {len(mcqs)}\n"
-                            f"───────────\n"
-                            f"<a href=\"{exam_link}\"><b>🌐 Website Exam</b></a>"
+                            f'{_serial}. <a href="{exam_link}"><b>{_html_escape(topic)}</b></a> ({len(mcqs)})\n'
+                            f'   <a href="{exam_link}">🌐 Website Exam</a>'
                             f"   "
-                            f"<a href=\"{quick_link}\"><b>⚡ Rapid Practice Game</b></a>"
+                            f'<a href="{quick_link}">⚡ Rapid Practice Game</a>'
                         )
                     else:
                         # Mood 5 (links_variant="all_links"; also the
@@ -1813,35 +1818,46 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                         exam_link = f"{GH_PAGES_EXAM_URL}?id={cache_id}"
                         quick_link = f"{GH_PAGES_QUICK_URL}?id={cache_id}"
                         quote_body = (
-                            f"<b>{_serial}. {_html_escape(topic)}</b>\n"
-                            f"📌 মোট MCQ: {len(mcqs)}\n"
-                            f"───────────\n"
-                            f"<a href=\"{poll_link}\"><b>🔰 Poll Practice</b></a>"
+                            f'{_serial}. <a href="{quiz_link}"><b>{_html_escape(topic)}</b></a> ({len(mcqs)})\n'
+                            f'   <a href="{poll_link}">🔰 Poll Practice</a>'
                             f"   "
-                            f"<a href=\"{quiz_link}\"><b>🔗 Quiz Solve</b></a>\n"
-                            f"───────────\n"
-                            f"<a href=\"{exam_link}\"><b>🌐 Website Exam</b></a>"
+                            f'<a href="{quiz_link}">🔗 Quiz Solve</a>'
                             f"   "
-                            f"<a href=\"{quick_link}\"><b>⚡ Rapid Practice Game</b></a>\n"
-                            f"───────────\n"
-                            f"<a href=\"{pdf_link}\"><b>📄 Premium PDF</b></a>"
+                            f'<a href="{exam_link}">🌐 Website Exam</a>'
+                            f"   "
+                            f'<a href="{quick_link}">⚡ Rapid Practice Game</a>'
+                            f"   "
+                            f'<a href="{pdf_link}">📄 Premium PDF</a>'
                         )
-                    blocks.append(f"<blockquote>{quote_body}</blockquote>")
+                    blocks.append(quote_body)
                 if not blocks:
                     continue
                 total_topics += len(blocks)
+                # Full Exam quiz link: topicwise sob MCQ ek cache-e.
+                _g_all = [m for b in g_batches for m in (b.get("mcqs") or [])]
+                _full_quiz = ""
+                if _g_all and not website_only and links_variant != "website_rapid":
+                    try:
+                        _fcid = gen_session_id()
+                        await db_save_mcq_cache(_fcid, _fcid, 0, g_title or "MCQ", _g_all, channel_id=channel_id)
+                        _full_quiz = f"https://t.me/{bot_un}?start=pdf_{_fcid}"
+                    except Exception as e:
+                        logger.warning(f"[LMS-Send-Links] full-exam cache failed: {e}")
+                _ft = _html_escape(g_title or 'MCQ')
+                _box_head = [
+                    (f'🎓<b>Full Exam:</b> <a href="{_full_quiz}"><b>{_ft}</b></a>'
+                     if _full_quiz else f"🎓<b>Full Exam:</b> <b>{_ft}</b>"),
+                    f"🌟মোট প্রশ্ন: {len(_g_all)} | 📦 টপিক: {len(blocks)}",
+                    "📚<b>Topicwise Quiz:</b>",
+                ]
+                exam_units.append({"head": _box_head, "chunks": blocks,
+                                   "subject": g_subject})
                 if len(groups) > 1:
-                    # Subject is common across all exams in single-post mode
-                    # (guaranteed by the caller) — shown once at the very top
-                    # instead of repeating per exam.
-                    g_header = f"◼️<b>{_html_escape(g_title or 'MCQ')}</b>"
+                    g_header = ""
                 else:
-                    g_header = (
-                        f"🟥<b>{_html_escape(g_subject or 'MCQ')}</b>\n"
-                        f"{sep}\n"
-                        f"◼️<b>{_html_escape(g_title or 'MCQ')}</b>"
-                    )
-                section_texts.append(f"\n{sep}\n".join([g_header] + blocks))
+                    g_header = f"🟥<b>{_html_escape(g_subject or 'MCQ')}</b>\n{sep}"
+                _box = "<blockquote>" + "\n".join(_box_head + blocks) + "</blockquote>"
+                section_texts.append((g_header + "\n" + _box) if g_header else _box)
 
             if not section_texts:
                 job["status"] = "error"
@@ -1859,21 +1875,39 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                 post_text = section_texts[0]
 
             def _pack(text, limit=3800, first_limit=None):
-                # split ONLY at block boundaries (each piece is complete HTML) and only if too long
-                parts = text.split(f"\n{sep}\n")
-                out, cur = [], ""
+                # Ek exam = ek box; box boro hole topic chunk boundary-te
+                # vag, prottek part-e box head repeat (Full Exam + topicwise).
                 lim = first_limit or limit
-                for p in parts:
-                    cand = (cur + f"\n{sep}\n" + p) if cur else p
-                    if cur and len(cand) > lim:
-                        out.append(cur)
-                        cur = p
-                        lim = limit
-                    else:
-                        cur = cand
+                out, cur = [], ""
+                _subj = ""
+                if len(groups) > 1:
+                    _subj = (f"🟥<b>{_html_escape((groups[0].get('subject') or 'MCQ'))}</b>\n{sep}{sep}")
+                elif exam_units:
+                    _subj = f"🟥<b>{_html_escape(exam_units[0]['subject'] or 'MCQ')}</b>\n{sep}"
+                for unit in exam_units:
+                    head = "\n".join(unit["head"])
+                    seg_chunks = []
+                    for chunk in unit["chunks"]:
+                        cand_chunks = seg_chunks + [chunk]
+                        seg = "<blockquote>" + head + "\n" + "\n".join(cand_chunks) + "</blockquote>"
+                        cand = (cur + f"\n{sep}{sep}\n" + seg) if cur else ((_subj + "\n" + seg) if _subj and not out else seg)
+                        if (cur or seg_chunks) and len(cand) > lim:
+                            if seg_chunks:
+                                seg_done = "<blockquote>" + head + "\n" + "\n".join(seg_chunks) + "</blockquote>"
+                                done = (cur + f"\n{sep}{sep}\n" + seg_done) if cur else ((_subj + "\n" + seg_done) if _subj and not out else seg_done)
+                                out.append(done)
+                            elif cur:
+                                out.append(cur)
+                            cur, seg_chunks = "", [chunk]
+                            lim = limit
+                        else:
+                            seg_chunks = cand_chunks
+                    if seg_chunks:
+                        seg = "<blockquote>" + head + "\n" + "\n".join(seg_chunks) + "</blockquote>"
+                        cur = (cur + f"\n{sep}{sep}\n" + seg) if cur else ((_subj + "\n" + seg) if _subj and not out else seg)
                 if cur:
                     out.append(cur)
-                return out
+                return out or [text]
 
             # ONE gathered main post, sent as a SINGLE message:
             # - if the whole content fits Telegram's photo-caption limit (<=1024) -> image + caption
@@ -2052,13 +2086,26 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
         master_chat_id_for_edit = channel_id
         master_is_photo = False
 
+        # Full Exam quiz link (topicwise sob MCQ ek cache-e) -- summary
+        # box-er Full Exam title-e embedded.
+        full_quiz_link = ""
+        _all_batch_mcqs = [m for b in batches for m in (b.get("mcqs") or [])]
+        if _all_batch_mcqs:
+            try:
+                _fcid = gen_session_id()
+                await db_save_mcq_cache(_fcid, _fcid, 0, exam_title or "MCQ", _all_batch_mcqs, channel_id=channel_id)
+                full_quiz_link = f"https://t.me/{await get_bot_username()}?start=pdf_{_fcid}"
+            except Exception as e:
+                logger.warning(f"[LMS-Send] full-exam cache failed: {e}")
+
         def _live_master_summary_text() -> str:
             pending_links = list(batch_links)
             for i in range(len(pending_links), total_batches):
                 topic_i = (batches[i].get("topic") or "Special MCQ By ATLAS")
                 count_i = len(batches[i].get("mcqs") or [])
                 pending_links.append((i + 1, "⏳ চলমান..." if i == len(batch_links) else "", count_i, topic_i))
-            return csv_get_master_summary(exam_title or "MCQ", sent_total, total_batches, pending_links, subject=subject or "MCQ", show_website_link=False)
+            _disp_total = sent_total or sum(len(b.get("mcqs") or []) for b in batches)
+            return csv_get_master_summary(exam_title or "MCQ", _disp_total, total_batches, pending_links, subject=subject or "MCQ", show_website_link=False, embedded_box=True, full_quiz_link=full_quiz_link)
 
         try:
             # Forum-topic sends already have a topic header/icon in the chat
@@ -11829,7 +11876,8 @@ def csv_get_ending_message(topic: str, count: int, first_link: str = "", ask_sco
 
 def csv_get_master_summary(topic: str, total: int,
                             total_batches: int, batch_links: list,
-                            subject: str = None, show_website_link: bool = True) -> str:
+                            subject: str = None, show_website_link: bool = True,
+                            embedded_box: bool = False, full_quiz_link: str = "") -> str:
     """
     batch_links = [(part_num, link, count, batch_topic), ...]
     link states: "" (pending, not started yet -- no link line shown),
@@ -11849,7 +11897,9 @@ def csv_get_master_summary(topic: str, total: int,
     """
     main_text = topic or "Special MCQ By ATLAS"
     sep = "▬▬▬▬▬▬▬▬▬▬"
-    if subject:
+    if subject and embedded_box:
+        text = f"🟥<b>{_html_escape(subject)}</b>\n{sep}\n"
+    elif subject:
         text = (
             f"🟥<b>{_html_escape(subject)}</b>\n"
             f"{sep}\n"
@@ -11864,22 +11914,58 @@ def csv_get_master_summary(topic: str, total: int,
             f"🌟মোট প্রশ্ন: {total}\n"
             f"📦 মোট টপিক সংখ্যা: {total_batches}\n\n"
         )
-    for entry in batch_links:
-        part_n, link, count = entry[0], entry[1], entry[2]
-        batch_topic = entry[3] if len(entry) > 3 and entry[3] else f"Part-{part_n:02d}"
-        quiz_link = entry[4] if len(entry) > 4 and entry[4] else ""
-        exam_link = entry[5] if len(entry) > 5 and entry[5] else ""
-        poll_again_link = entry[6] if len(entry) > 6 and entry[6] else ""
-        block = f"🔰Topic-{part_n:02d}\n📍({batch_topic})({count})"
-        if link:
-            block += f"\n🔗First Poll Link:\n{link}"
-        if poll_again_link:
-            block += f"\n\n<b>🔄Poll Again:</b>\n{poll_again_link}"
-        if quiz_link:
-            block += f"\n\n<b>🎯Quiz Again:</b>\n{quiz_link}"
-        if exam_link and show_website_link:
-            block += f"\n\n<b>🌐Website Link:</b>\n{exam_link}"
-        text += "<blockquote>" + block + "</blockquote>\n" + f"{sep}\n\n"
+    if embedded_box:
+        # Readymade Send (sob mood): specific exam + tar topicwise sob
+        # ekta box-e. Jetate topicwise ache setai Full Exam -- Full Exam
+        # title-e full quiz link embedded, prottek topic-er name-ei tar
+        # quiz link embedded (raw URL na).
+        _full_title = _html_escape(main_text)
+        _lines = [
+            (f'🎓<b>Full Exam:</b> <a href="{full_quiz_link}"><b>{_full_title}</b></a>'
+             if full_quiz_link else f"🎓<b>Full Exam:</b> <b>{_full_title}</b>"),
+            f"🌟মোট প্রশ্ন: {total} | 📦 টপিক: {total_batches}",
+            "📚<b>Topicwise Quiz:</b>",
+        ]
+        for entry in batch_links:
+            part_n, link, count = entry[0], entry[1], entry[2]
+            batch_topic = entry[3] if len(entry) > 3 and entry[3] else f"Part-{part_n:02d}"
+            quiz_link = entry[4] if len(entry) > 4 and entry[4] else ""
+            exam_link = entry[5] if len(entry) > 5 and entry[5] else ""
+            poll_again_link = entry[6] if len(entry) > 6 and entry[6] else ""
+            _t = _html_escape(str(batch_topic))
+            _href = quiz_link or (link if link and link.startswith("http") else "")
+            _line = (f'{part_n}. <a href="{_href}"><b>{_t}</b></a> ({count})'
+                     if _href else f"{part_n}. <b>{_t}</b> ({count})")
+            _extra = []
+            if link and link.startswith("http"):
+                _extra.append(f'<a href="{link}">🔗First Poll</a>')
+            elif link:
+                _extra.append(link)
+            if poll_again_link:
+                _extra.append(f'<a href="{poll_again_link}">🔄Poll Again</a>')
+            if exam_link and show_website_link:
+                _extra.append(f'<a href="{exam_link}">🌐Website</a>')
+            if _extra:
+                _line += "\n   " + "  ".join(_extra)
+            _lines.append(_line)
+        text += "<blockquote>" + "\n".join(_lines) + "</blockquote>\n\n"
+    else:
+        for entry in batch_links:
+            part_n, link, count = entry[0], entry[1], entry[2]
+            batch_topic = entry[3] if len(entry) > 3 and entry[3] else f"Part-{part_n:02d}"
+            quiz_link = entry[4] if len(entry) > 4 and entry[4] else ""
+            exam_link = entry[5] if len(entry) > 5 and entry[5] else ""
+            poll_again_link = entry[6] if len(entry) > 6 and entry[6] else ""
+            block = f"🔰Topic-{part_n:02d}\n📍({batch_topic})({count})"
+            if link:
+                block += f"\n🔗First Poll Link:\n{link}"
+            if poll_again_link:
+                block += f"\n\n<b>🔄Poll Again:</b>\n{poll_again_link}"
+            if quiz_link:
+                block += f"\n\n<b>🎯Quiz Again:</b>\n{quiz_link}"
+            if exam_link and show_website_link:
+                block += f"\n\n<b>🌐Website Link:</b>\n{exam_link}"
+            text += "<blockquote>" + block + "</blockquote>\n" + f"{sep}\n\n"
     text += (
         "<blockquote>"
         "📌 এটলাসের Exam Batch এ অসংখ্য প্রশ্ন প্রাক্টিসের সুযোগ আছে।\n"
@@ -11912,28 +11998,43 @@ def csv_get_multi_exam_master_summary(exam_entries: list, show_website_link: boo
         f"📦 মোট টপিক সংখ্যা: {grand_batches}\n"
         f"📚 মোট এক্সাম: {len(exam_entries)}\n\n"
     )
-    for ex_idx, (ex_title, ex_subject, ex_total, ex_total_batches, batch_links) in enumerate(exam_entries):
-        header_bits = []
+    for ex_idx, _ex in enumerate(exam_entries):
+        ex_title, ex_subject, ex_total, ex_total_batches, batch_links = _ex[:5]
+        full_quiz_link = _ex[5] if len(_ex) > 5 and _ex[5] else ""
         if ex_subject:
-            header_bits.append(f"🟧<b>{_html_escape(ex_subject)}</b>")
-        header_bits.append(f"◼️<b>{_html_escape(ex_title or 'MCQ')}</b>")
-        text += "\n".join(header_bits) + f"\n🌟প্রশ্ন: {ex_total} | 📦 টপিক: {ex_total_batches}\n\n"
+            text += f"🟧<b>{_html_escape(ex_subject)}</b>\n"
+        # Specific exam + tar topicwise sob ekta box-e; Full Exam title-e
+        # full quiz link, topic name-ei topic quiz link embedded.
+        _ft = _html_escape(ex_title or 'MCQ')
+        _lines = [
+            (f'🎓<b>Full Exam:</b> <a href="{full_quiz_link}"><b>{_ft}</b></a>'
+             if full_quiz_link else f"🎓<b>Full Exam:</b> <b>{_ft}</b>"),
+            f"🌟প্রশ্ন: {ex_total} | 📦 টপিক: {ex_total_batches}",
+            "📚<b>Topicwise Quiz:</b>",
+        ]
         for entry in batch_links:
             part_n, link, count = entry[0], entry[1], entry[2]
             batch_topic = entry[3] if len(entry) > 3 and entry[3] else f"Part-{part_n:02d}"
             quiz_link = entry[4] if len(entry) > 4 and entry[4] else ""
             exam_link = entry[5] if len(entry) > 5 and entry[5] else ""
             poll_again_link = entry[6] if len(entry) > 6 and entry[6] else ""
-            block = f"🔰Topic-{part_n:02d}\n📍({batch_topic})({count})"
-            if link:
-                block += f"\n🔗First Poll Link:\n{link}"
+            _t = _html_escape(str(batch_topic))
+            _href = quiz_link or (link if link and link.startswith("http") else "")
+            _line = (f'{part_n}. <a href="{_href}"><b>{_t}</b></a> ({count})'
+                     if _href else f"{part_n}. <b>{_t}</b> ({count})")
+            _extra = []
+            if link and link.startswith("http"):
+                _extra.append(f'<a href="{link}">🔗First Poll</a>')
+            elif link:
+                _extra.append(link)
             if poll_again_link:
-                block += f"\n\n<b>🔄Poll Again:</b>\n{poll_again_link}"
-            if quiz_link:
-                block += f"\n\n<b>🎯Quiz Again:</b>\n{quiz_link}"
+                _extra.append(f'<a href="{poll_again_link}">🔄Poll Again</a>')
             if exam_link and show_website_link:
-                block += f"\n\n<b>🌐Website Link:</b>\n{exam_link}"
-            text += "<blockquote>" + block + "</blockquote>\n"
+                _extra.append(f'<a href="{exam_link}">🌐Website</a>')
+            if _extra:
+                _line += "\n   " + "  ".join(_extra)
+            _lines.append(_line)
+        text += "<blockquote>" + "\n".join(_lines) + "</blockquote>\n"
         if ex_idx < len(exam_entries) - 1:
             text += f"{sep}\n{sep}\n\n"
         else:
