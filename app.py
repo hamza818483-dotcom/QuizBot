@@ -45235,6 +45235,293 @@ async def _cross_bot_watchdog_task() -> None:
 async def health():
     return {"status": "ok", "db": sb is not None, "gemini_keys": len(key_rotator.keys), "bot_token": bool(BOT_TOKEN), "active_jobs": _active_jobs.get("count", 0)}
 
+
+# ============================================================
+# TELEGRAM STORAGE (LMS "Telegram" mood) — /api/tg-storage/*
+# File R2-r bodole user-er set kora TG channel/group-e userbot
+# (Telethon, tg_storage.py) diye upload hoy; student signed URL
+# diye Range stream kore khole (pdf.js). Auth: upload-e Supabase
+# JWT + profiles.role admin/teacher; sign-e jekono logged-in user;
+# file GET-e HMAC signature (LMS_API_SECRET, exp 12h).
+# ============================================================
+import hmac as _hmac
+import tempfile as _tempfile
+from urllib.parse import quote as _url_quote
+
+from fastapi.middleware.cors import CORSMiddleware as _CORSMiddleware
+from fastapi.responses import StreamingResponse as _StreamingResponse
+
+import tg_storage as _tg_storage
+from core import LMS_SUPABASE_URL as _LMS_SB_URL, LMS_SUPABASE_SERVICE_KEY as _LMS_SB_KEY
+
+# Browser (atlascourses.com) theke direct fetch/pdf.js-er jonno CORS.
+# Age kono CORS chilo na; origin list strict (credentials off, Bearer header).
+app.add_middleware(
+    _CORSMiddleware,
+    allow_origins=["https://atlascourses.com", "https://www.atlascourses.com"],
+    allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Range"],
+    expose_headers=["Content-Range", "Content-Length", "Accept-Ranges", "Content-Disposition"],
+    allow_credentials=False,
+)
+
+_TG_STORAGE_SIGN_TTL = 12 * 3600  # signed URL 12 ghonta valid
+
+
+def _tg_storage_error(message, status):
+    return JSONResponse({"ok": False, "error": message}, status_code=status)
+
+
+async def _tg_storage_verify_user(request, require_admin_teacher=False):
+    """Authorization: Bearer <Supabase JWT> verify.
+    Return (user_dict, None) ba (None, JSONResponse error)."""
+    if not _LMS_SB_URL or not _LMS_SB_KEY:
+        return None, _tg_storage_error(
+            "LMS_SUPABASE_URL / LMS_SUPABASE_SERVICE_KEY env set nei — auth verify kora jacche na.", 503)
+    auth = request.headers.get("authorization", "") or ""
+    if not auth.lower().startswith("bearer ") or not auth[7:].strip():
+        return None, _tg_storage_error("Authorization: Bearer <Supabase JWT> header lagbe.", 401)
+    jwt = auth[7:].strip()
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.get(
+                f"{_LMS_SB_URL.rstrip('/')}/auth/v1/user",
+                headers={"apikey": _LMS_SB_KEY, "Authorization": f"Bearer {jwt}"},
+            )
+            if r.status_code != 200:
+                return None, _tg_storage_error("Login session valid na — abar login kore try koro.", 401)
+            user = r.json()
+            if require_admin_teacher:
+                pr = await client.get(
+                    f"{_LMS_SB_URL.rstrip('/')}/rest/v1/profiles",
+                    params={"id": f"eq.{user.get('id', '')}", "select": "role"},
+                    headers={"apikey": _LMS_SB_KEY, "Authorization": f"Bearer {_LMS_SB_KEY}"},
+                )
+                rows = pr.json() if pr.status_code == 200 else []
+                role = str((rows[0].get("role") if rows else "") or "").lower()
+                if role not in ("admin", "teacher"):
+                    return None, _tg_storage_error(
+                        "Shudhu admin/teacher Telegram storage-e upload korte parbe.", 403)
+                user["role"] = role
+    except httpx.HTTPError as e:
+        logger.error(f"[TG-Storage] Supabase auth verify fail: {e}")
+        return None, _tg_storage_error("Auth server-e pouchano gelo na, ektu pore try koro.", 502)
+    return user, None
+
+
+def _tg_storage_signature(chat_id, message_id, exp):
+    msg = f"{chat_id}:{message_id}:{exp}".encode()
+    return _hmac.new(LMS_API_SECRET.encode(), msg, hashlib.sha256).hexdigest()
+
+
+def _tg_storage_signed_path(chat_id, message_id, name=None):
+    """(signed_path, exp) — LMS_API_SECRET na thakle (None, None)."""
+    if not LMS_API_SECRET:
+        return None, None
+    exp = int(time.time()) + _TG_STORAGE_SIGN_TTL
+    sig = _tg_storage_signature(chat_id, message_id, exp)
+    path = f"/api/tg-storage/file/{chat_id}/{message_id}?exp={exp}&sig={sig}"
+    if name:
+        path += f"&name={_url_quote(str(name))}"
+    return path, exp
+
+
+@app.get("/api/tg-storage/health")
+async def tg_storage_health():
+    """Userbot session ache kina + connected/authorized kina (secret chara)."""
+    result = await _tg_storage.health()
+    result.setdefault("ok", False)
+    return result
+
+
+@app.post("/api/tg-storage/upload")
+async def tg_storage_upload(request: Request, file: UploadFile = File(...),
+                            chat_id: str = Form(...), title: str = Form("")):
+    """Multipart upload (admin/teacher JWT) -> temp disk -> userbot diye
+    channel/group-e document. Double-hop: browser->HF->Telegram."""
+    user, err = await _tg_storage_verify_user(request, require_admin_teacher=True)
+    if err:
+        return err
+    filename = os.path.basename((file.filename or "file.pdf").strip()) or "file.pdf"
+    filename = filename[:200]
+    ext = os.path.splitext(filename)[1]
+    ext = ext if re.fullmatch(r"\.[A-Za-z0-9]{1,10}", ext or "") else ".pdf"
+    max_bytes = int(os.environ.get("TG_STORAGE_MAX_BYTES", str(2 * 1024 ** 3)) or 2 * 1024 ** 3)
+
+    tmp = _tempfile.NamedTemporaryFile(delete=False, prefix="tgstorage_", suffix=ext)
+    tmp_path = tmp.name
+    size = 0
+    last_log = 0
+    try:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > max_bytes:
+                return _tg_storage_error(
+                    f"File onek boro ({size} bytes) — Telegram storage limit {max_bytes} bytes.", 413)
+            tmp.write(chunk)
+            if size - last_log >= 16 * 1024 * 1024:
+                last_log = size
+                logger.info(f"[TG-Storage] receiving {filename!r}: {size} bytes")
+        tmp.close()
+        if size == 0:
+            return _tg_storage_error("File empty — upload korar moto kichu nai.", 400)
+        logger.info(f"[TG-Storage] received {filename!r} {size} bytes, uploading to chat_id={chat_id}")
+
+        _last_pct = [-10]
+
+        def _progress(sent, total):
+            if total:
+                pct = int(sent * 100 / total)
+                if pct >= _last_pct[0] + 10:
+                    _last_pct[0] = pct
+                    logger.info(f"[TG-Storage] TG upload {filename!r}: {pct}% ({sent}/{total})")
+
+        result = await _tg_storage.upload(
+            chat_id, tmp_path, filename,
+            caption=(title.strip() or filename)[:1024],
+            progress_callback=_progress,
+        )
+    except _tg_storage.TgStorageError as e:
+        return _tg_storage_error(str(e), e.status)
+    except Exception as e:
+        logger.error(f"[TG-Storage] upload fail: {e}", exc_info=True)
+        return _tg_storage_error(f"Upload fail: {type(e).__name__}: {e}", 502)
+    finally:
+        try:
+            tmp.close()
+        except Exception:
+            pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+    signed_path, exp = _tg_storage_signed_path(result["chat_id"], result["message_id"], filename)
+    return {
+        "ok": True,
+        "chat_id": result["chat_id"],
+        "message_id": result["message_id"],
+        "size": result["size"],
+        "file_name": filename,
+        "file_url": f"/api/tg-storage/file/{result['chat_id']}/{result['message_id']}",
+        "signed_url": signed_path,
+        "exp": exp,
+    }
+
+
+@app.post("/api/tg-storage/sign")
+async def tg_storage_sign(request: Request):
+    """{chat_id, message_id, name?} + logged-in JWT -> 12h signed path."""
+    user, err = await _tg_storage_verify_user(request)
+    if err:
+        return err
+    try:
+        data = await request.json()
+    except Exception:
+        return _tg_storage_error("JSON body lagbe: {chat_id, message_id}", 400)
+    chat_id = data.get("chat_id")
+    message_id = data.get("message_id")
+    if chat_id is None or str(chat_id).strip() == "" or message_id is None:
+        return _tg_storage_error("chat_id ar message_id dutoi lagbe.", 400)
+    try:
+        message_id = int(message_id)
+    except (TypeError, ValueError):
+        return _tg_storage_error("message_id number hote hobe.", 400)
+    chat_id = _tg_storage._parse_chat_id(chat_id)
+    signed_path, exp = _tg_storage_signed_path(chat_id, message_id, data.get("name"))
+    if not signed_path:
+        return _tg_storage_error("LMS_API_SECRET env set nei — signed URL banano jacche na.", 503)
+    return {"ok": True, "url": signed_path, "path": signed_path,
+            "exp": exp, "expires_in": _TG_STORAGE_SIGN_TTL}
+
+
+def _tg_storage_parse_range(range_header, size):
+    """Return (start, end_inclusive) | None (full) | 'invalid' (416)."""
+    if not range_header:
+        return None
+    m = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+    if not m or (m.group(1) == "" and m.group(2) == ""):
+        return None  # multi-range/unknown unit: HTTP onujayi ignore -> full 200
+    if m.group(1) == "":  # suffix: sesh N byte
+        suffix = int(m.group(2))
+        if suffix == 0:
+            return "invalid"
+        return (max(0, size - suffix), size - 1)
+    start = int(m.group(1))
+    if start >= size:
+        return "invalid"
+    end = int(m.group(2)) if m.group(2) else size - 1
+    if end < start:
+        return "invalid"
+    return (start, min(end, size - 1))
+
+
+@app.api_route("/api/tg-storage/file/{chat_id}/{message_id}", methods=["GET", "HEAD"])
+async def tg_storage_file(chat_id: str, message_id: int, request: Request):
+    """Signed URL diye file stream. Range header -> 206 (pdf.js)."""
+    if not LMS_API_SECRET:
+        return _tg_storage_error("LMS_API_SECRET env set nei — file serve kora jacche na.", 503)
+    chat_id = _tg_storage._parse_chat_id(chat_id)
+    try:
+        exp = int(request.query_params.get("exp", "0"))
+    except ValueError:
+        exp = 0
+    sig = request.query_params.get("sig", "")
+    expected = _tg_storage_signature(chat_id, message_id, exp)
+    if not sig or not _hmac.compare_digest(sig, expected):
+        return _tg_storage_error("Signed URL valid na.", 403)
+    if exp <= int(time.time()):
+        return _tg_storage_error("Signed URL expire hoye geche — notun kore sign korte hobe.", 403)
+
+    try:
+        meta = await _tg_storage.get_file_meta(chat_id, message_id)
+    except _tg_storage.TgStorageError as e:
+        return _tg_storage_error(str(e), e.status)
+    size = meta["size"]
+    name = request.query_params.get("name") or meta["name"]
+    # Header injection rokhha: quote/newline bad, non-ASCII filename* diye.
+    safe_name = re.sub(r'["\r\n]', "", str(name))[:200] or "file.pdf"
+    disposition = (f"inline; filename=\"{safe_name.encode('ascii', 'replace').decode()}\"; "
+                   f"filename*=UTF-8''{_url_quote(safe_name)}")
+    content_type = meta["mime_type"] if meta["mime_type"] != "application/octet-stream" else "application/pdf"
+
+    parsed = _tg_storage_parse_range(request.headers.get("range"), size)
+    if parsed == "invalid":
+        return Response(status_code=416, headers={
+            "Content-Range": f"bytes */{size}", "Accept-Ranges": "bytes"})
+    if parsed is None:
+        start, end, status = 0, size - 1, 200
+    else:
+        start, end, status = parsed[0], parsed[1], 206
+    length = end - start + 1
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(length),
+        "Content-Disposition": disposition,
+        "Cache-Control": "private, max-age=3600",
+    }
+    if status == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    if request.method == "HEAD":
+        return Response(status_code=status, headers=headers, media_type=content_type)
+
+    async def _body():
+        try:
+            async for chunk in _tg_storage.stream(chat_id, message_id, offset=start, limit=length):
+                yield chunk
+        except Exception as e:
+            # Headers already sent — status bodlano jabe na, connection
+            # kete jabe; pdf.js range retry korbe. Log-e karon thakuk.
+            logger.error(f"[TG-Storage] stream cut chat_id={chat_id} msg={message_id} "
+                         f"range={start}-{end}: {type(e).__name__}: {e}")
+
+    return _StreamingResponse(_body(), status_code=status, headers=headers,
+                              media_type=content_type)
+
 @app.on_event("startup")
 async def startup():
     # ⚠️ ToS GUARDRAIL: this process, wherever it's deployed (HF Space,
