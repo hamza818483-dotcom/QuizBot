@@ -197,12 +197,20 @@ async def _with_flood_retry(coro_factory, what):
             )
 
 
-async def upload(chat_id, file_path, filename, caption=None, progress_callback=None):
+async def upload(chat_id, file_path, filename, caption=None, progress_callback=None, topic_id=None):
     """Local file userbot diye channel/group-e document hishebe upload.
     Return: {chat_id, message_id, size, file_name}. Serial (lock)."""
     if not os.path.isfile(file_path):
         raise TgStorageError(f"Upload file khuje paowa gelo na: {file_path}", status=400)
     size = os.path.getsize(file_path)
+    # Forum group-er topic ID (optional): dile PDF oi topic-ei uthbe
+    # (Telethon-e reply_to=topic_id), khali/None hole general.
+    if topic_id is not None and str(topic_id).strip() != "":
+        if not str(topic_id).strip().isdigit() or int(topic_id) <= 0:
+            raise TgStorageError("Topic ID shudhu positive number hobe.", status=400)
+        topic_id = int(topic_id)
+    else:
+        topic_id = None
     client = await get_client()
     entity = await _resolve_entity(client, chat_id)
 
@@ -215,6 +223,7 @@ async def upload(chat_id, file_path, filename, caption=None, progress_callback=N
             uploaded,
             caption=caption or filename,
             force_document=True,
+            **({"reply_to": topic_id} if topic_id else {}),
         )
 
     async with _UPLOAD_LOCK:
@@ -227,11 +236,12 @@ async def upload(chat_id, file_path, filename, caption=None, progress_callback=N
     if msg is None or getattr(msg, "id", None) is None:
         raise TgStorageError("Telegram upload-er por message id paowa gelo na.")
     logger.info(
-        f"[TG-Storage] uploaded chat_id={chat_id} message_id={msg.id} "
-        f"size={size} name={filename!r}"
+        f"[TG-Storage] uploaded chat_id={chat_id} topic_id={topic_id} "
+        f"message_id={msg.id} size={size} name={filename!r}"
     )
     return {
         "chat_id": _parse_chat_id(chat_id),
+        "topic_id": topic_id,
         "message_id": int(msg.id),
         "size": size,
         "file_name": filename,

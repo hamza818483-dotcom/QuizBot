@@ -45337,7 +45337,8 @@ async def tg_storage_health():
 
 @app.post("/api/tg-storage/upload")
 async def tg_storage_upload(request: Request, file: UploadFile = File(...),
-                            chat_id: str = Form(...), title: str = Form("")):
+                            chat_id: str = Form(...), title: str = Form(""),
+                            topic_id: str = Form("")):
     """Multipart upload (admin/teacher JWT) -> temp disk -> userbot diye
     channel/group-e document. Double-hop: browser->HF->Telegram."""
     user, err = await _tg_storage_verify_user(request, require_admin_teacher=True)
@@ -45384,6 +45385,7 @@ async def tg_storage_upload(request: Request, file: UploadFile = File(...),
             chat_id, tmp_path, filename,
             caption=(title.strip() or filename)[:1024],
             progress_callback=_progress,
+            topic_id=topic_id.strip() or None,
         )
     except _tg_storage.TgStorageError as e:
         return _tg_storage_error(str(e), e.status)
@@ -45404,6 +45406,7 @@ async def tg_storage_upload(request: Request, file: UploadFile = File(...),
     return {
         "ok": True,
         "chat_id": result["chat_id"],
+        "topic_id": result.get("topic_id"),
         "message_id": result["message_id"],
         "size": result["size"],
         "file_name": filename,
