@@ -45588,7 +45588,10 @@ async def tg_storage_file(chat_id: str, message_id: int, request: Request):
     safe_name = re.sub(r'["\r\n]', "", str(name))[:200] or "file.pdf"
     disposition = (f"inline; filename=\"{safe_name.encode('ascii', 'replace').decode()}\"; "
                    f"filename*=UTF-8''{_url_quote(safe_name)}")
-    content_type = meta["mime_type"] if meta["mime_type"] != "application/octet-stream" else "application/pdf"
+    content_type = meta["mime_type"]
+    if content_type == "application/octet-stream":
+        _ext = os.path.splitext(safe_name)[1].lower()
+        content_type = {".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime"}.get(_ext, "application/pdf")
 
     parsed = _tg_storage_parse_range(request.headers.get("range"), size)
     if parsed == "invalid":
