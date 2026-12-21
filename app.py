@@ -45499,6 +45499,75 @@ async def tg_storage_upload(request: Request, file: UploadFile = File(...),
     }
 
 
+
+# --- Sign security (2026-12-22, system-design video rate-limiter apply) ---
+# Age sign-e jekono logged-in user raw chat_id/message_id diye sign nite
+# parto: premium PDF frontend lock bypass + channel-er jekono message
+# enumeration sombhob chilo. Ekhon: per-user rate limit (30/min) +
+# allowlist (book_pdfs r2_key / classes telegram_video_ref-e thaka file-i
+# sign hobe) + premium/hidden book PDF shudhu admin/teacher/prerender.
+_TG_SIGN_RATE = {}
+
+
+def _tg_sign_rate_ok(user_id):
+    now = time.time()
+    hits = [t for t in _TG_SIGN_RATE.get(user_id, []) if now - t < 60]
+    if len(hits) >= 30:
+        _TG_SIGN_RATE[user_id] = hits
+        return False
+    hits.append(now)
+    _TG_SIGN_RATE[user_id] = hits
+    return True
+
+
+async def _tg_storage_sign_allowed(user, chat_id, message_id):
+    """Return None (allowed) ba JSONResponse error. Fail closed."""
+    role = str(user.get("role") or "").lower()
+    if role in ("admin", "teacher", "prerender"):
+        return None
+    ref = f"tg:{chat_id}:{message_id}"
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            # Staff kina (sign verify role set kore na)
+            pr = await client.get(
+                f"{_LMS_SB_URL.rstrip('/')}/rest/v1/user_roles",
+                params={"user_id": f"eq.{user.get('id', '')}",
+                        "role": "in.(admin,teacher)", "select": "role"},
+                headers={"apikey": _LMS_SB_KEY,
+                         "Authorization": f"Bearer {_LMS_SB_KEY}"})
+            if pr.status_code == 200 and pr.json():
+                return None
+            # Book PDF allowlist (QuizBot DB, fallback main DB)
+            for base, key in ((SUPABASE_URL, SUPABASE_KEY),
+                              (_LMS_SB_URL, _LMS_SB_KEY)):
+                if not base or not key:
+                    continue
+                r = await client.get(
+                    f"{base.rstrip('/')}/rest/v1/book_pdfs",
+                    params={"r2_key": f"eq.{ref}",
+                            "select": "is_premium,is_hidden", "limit": "1"},
+                    headers={"apikey": key, "Authorization": f"Bearer {key}"})
+                if r.status_code == 200 and r.json():
+                    row = r.json()[0]
+                    if row.get("is_premium") or row.get("is_hidden"):
+                        return _tg_storage_error(
+                            "Ei PDF premium — sign shudhu admin/teacher pabe.", 403)
+                    return None
+            # Class video allowlist (main DB)
+            r = await client.get(
+                f"{_LMS_SB_URL.rstrip('/')}/rest/v1/classes",
+                params={"telegram_video_ref": f"eq.{ref}",
+                        "select": "id", "limit": "1"},
+                headers={"apikey": _LMS_SB_KEY,
+                         "Authorization": f"Bearer {_LMS_SB_KEY}"})
+            if r.status_code == 200 and r.json():
+                return None
+    except httpx.HTTPError as e:
+        logger.error(f"[TG-Storage] sign allowlist check fail: {e}")
+        return _tg_storage_error("Verify kora gelo na, ektu pore try koro.", 502)
+    return _tg_storage_error("Ei file ATLAS-e registered na — sign hobe na.", 403)
+
+
 @app.post("/api/tg-storage/sign")
 async def tg_storage_sign(request: Request):
     """{chat_id, message_id, name?} + logged-in JWT (ba prerender
@@ -45533,6 +45602,11 @@ async def tg_storage_sign(request: Request):
     except (TypeError, ValueError):
         return _tg_storage_error("message_id number hote hobe.", 400)
     chat_id = _tg_storage._parse_chat_id(chat_id)
+    if not _tg_sign_rate_ok(str(user.get("id") or "unknown")):
+        return _tg_storage_error("Onek beshi request — 1 minute pore try koro.", 429)
+    _denied = await _tg_storage_sign_allowed(user, chat_id, message_id)
+    if _denied:
+        return _denied
     signed_path, exp = _tg_storage_signed_path(chat_id, message_id, data.get("name"))
     if not signed_path:
         return _tg_storage_error("LMS_API_SECRET env set nei — signed URL banano jacche na.", 503)
