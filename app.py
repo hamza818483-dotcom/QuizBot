@@ -45314,6 +45314,85 @@ async def _tg_storage_verify_user(request, require_admin_teacher=False):
     return user, None
 
 
+
+# Prerender (GitHub Actions) telegram-mood PDF render korte pare na:
+# file_url unsigned, sign endpoint shudhu Supabase JWT nito, tai
+# download 403 "Signed URL valid na" (pdf490, 2026-12-22). Sign-e ekhon
+# lms-1 pagewise-prerender workflow-er GitHub OIDC JWT-o cholbe
+# (cache-proxy /prerender/books-er motoi check: iss/aud/repo/workflow
+# + RS256 JWKS verify). Upload ekhono admin/teacher JWT only.
+_GH_OIDC_JWKS = {"keys": [], "fetched_at": 0.0}
+
+
+def _jwt_part_json(part):
+    raw = part.replace("-", "+").replace("_", "/")
+    raw += "=" * (-len(raw) % 4)
+    return json.loads(base64.urlsafe_b64decode(raw))
+
+
+def _b64url_bytes(part):
+    raw = part.replace("-", "+").replace("_", "/")
+    raw += "=" * (-len(raw) % 4)
+    return base64.urlsafe_b64decode(raw)
+
+
+async def _tg_storage_verify_github_oidc(jwt):
+    """Valid prerender OIDC hole user dict, na hole None."""
+    try:
+        parts = jwt.split(".")
+        if len(parts) != 3:
+            return None
+        header = _jwt_part_json(parts[0])
+        payload = _jwt_part_json(parts[1])
+        if payload.get("iss") != "https://token.actions.githubusercontent.com":
+            return None
+        aud = payload.get("aud")
+        if not (aud == "pagewise-prerender"
+                or isinstance(aud, list) and "pagewise-prerender" in aud):
+            return None
+        if not isinstance(payload.get("exp"), (int, float)) \
+                or payload["exp"] < time.time():
+            return None
+        if payload.get("repository") != "hamza818483-dotcom/lms-1":
+            return None
+        if not str(payload.get("job_workflow_ref") or "").startswith(
+                "hamza818483-dotcom/lms-1/.github/workflows/"
+                "pagewise-prerender.yml@"):
+            return None
+        now = time.time()
+        if not _GH_OIDC_JWKS["keys"] or now - _GH_OIDC_JWKS["fetched_at"] > 600:
+            async with httpx.AsyncClient(timeout=10) as client:
+                r = await client.get(
+                    "https://token.actions.githubusercontent.com"
+                    "/.well-known/jwks")
+                if r.status_code != 200:
+                    return None
+                _GH_OIDC_JWKS["keys"] = r.json().get("keys") or []
+                _GH_OIDC_JWKS["fetched_at"] = now
+        jwk = next((k for k in _GH_OIDC_JWKS["keys"]
+                    if k.get("kid") == header.get("kid")), None)
+        if not jwk:
+            return None
+        n = int.from_bytes(_b64url_bytes(jwk["n"]), "big")
+        e = int.from_bytes(_b64url_bytes(jwk["e"]), "big")
+        sig = int.from_bytes(_b64url_bytes(parts[2]), "big")
+        if sig >= n:
+            return None
+        k = (n.bit_length() + 7) // 8
+        em = pow(sig, e, n).to_bytes(k, "big")
+        digest = hashlib.sha256(
+            (parts[0] + "." + parts[1]).encode()).digest()
+        # DigestInfo prefix for SHA-256 (RSASSA-PKCS1-v1_5)
+        t = bytes.fromhex("3031300d060960864801650304020105000420") + digest
+        expected = b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t
+        if not _hmac.compare_digest(em, expected):
+            return None
+        return {"id": "github-actions-prerender", "role": "prerender"}
+    except Exception as exc:
+        logger.error(f"[TG-Storage] GitHub OIDC verify fail: {exc}")
+        return None
+
+
 def _tg_storage_signature(chat_id, message_id, exp):
     msg = f"{chat_id}:{message_id}:{exp}".encode()
     return _hmac.new(LMS_API_SECRET.encode(), msg, hashlib.sha256).hexdigest()
@@ -45422,10 +45501,25 @@ async def tg_storage_upload(request: Request, file: UploadFile = File(...),
 
 @app.post("/api/tg-storage/sign")
 async def tg_storage_sign(request: Request):
-    """{chat_id, message_id, name?} + logged-in JWT -> 12h signed path."""
-    user, err = await _tg_storage_verify_user(request)
-    if err:
-        return err
+    """{chat_id, message_id, name?} + logged-in JWT (ba prerender
+    workflow-er GitHub OIDC JWT) -> 12h signed path."""
+    auth = request.headers.get("authorization", "") or ""
+    jwt = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    user = None
+    if jwt:
+        try:
+            _iss = _jwt_part_json(jwt.split(".")[1]).get("iss")
+        except Exception:
+            _iss = None
+        if _iss == "https://token.actions.githubusercontent.com":
+            user = await _tg_storage_verify_github_oidc(jwt)
+            if not user:
+                return _tg_storage_error(
+                    "Prerender OIDC token valid na.", 401)
+    if not user:
+        user, err = await _tg_storage_verify_user(request)
+        if err:
+            return err
     try:
         data = await request.json()
     except Exception:
