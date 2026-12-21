@@ -45241,7 +45241,7 @@ async def health():
 # File R2-r bodole user-er set kora TG channel/group-e userbot
 # (Telethon, tg_storage.py) diye upload hoy; student signed URL
 # diye Range stream kore khole (pdf.js). Auth: upload-e Supabase
-# JWT + profiles.role admin/teacher; sign-e jekono logged-in user;
+# JWT + user_roles admin/teacher; sign-e jekono logged-in user;
 # file GET-e HMAC signature (LMS_API_SECRET, exp 12h).
 # ============================================================
 import hmac as _hmac
@@ -45293,9 +45293,13 @@ async def _tg_storage_verify_user(request, require_admin_teacher=False):
                 return None, _tg_storage_error("Login session valid na — abar login kore try koro.", 401)
             user = r.json()
             if require_admin_teacher:
+                # Role canonical jayga user_roles (profiles-e role column
+                # nai — age profiles.role select-e PostgREST 400 diye
+                # admin-keo 403 dito). Workers-der motoi check.
                 pr = await client.get(
-                    f"{_LMS_SB_URL.rstrip('/')}/rest/v1/profiles",
-                    params={"id": f"eq.{user.get('id', '')}", "select": "role"},
+                    f"{_LMS_SB_URL.rstrip('/')}/rest/v1/user_roles",
+                    params={"user_id": f"eq.{user.get('id', '')}",
+                            "role": "in.(admin,teacher)", "select": "role"},
                     headers={"apikey": _LMS_SB_KEY, "Authorization": f"Bearer {_LMS_SB_KEY}"},
                 )
                 rows = pr.json() if pr.status_code == 200 else []
