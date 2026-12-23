@@ -41752,19 +41752,46 @@ async def process_update(update: dict):
                     or _txt_check.startswith(_QUEUE_EXEMPT_PREFIX)):
                 _spawn_task(handle_message(_msg))
                 return
+            # Plain file (PDF/CSV/image document, no command text) is NOT a
+            # command — it must not enter the per-user serialize queue.
+            # 2026-12-23 user report: sending many PDFs together made the bot
+            # reply to EVERY file with "⏳ Ager command sesh howar opekkhay
+            # ache — command ektu porei shuru hobe...", because the first
+            # PDF occupied the queue worker and each following PDF counted
+            # as a queued "command". A bare PDF needs no serialization: its
+            # metadata is already cached above, and handle_message's own
+            # document paths (mhtml auto-queue, standalone image) are
+            # independent. Exceptions: flows actively awaiting a document
+            # from this uid (watermark / menu-add CSV / image collection)
+            # keep the old queued path so ordering with their setup command
+            # is preserved.
+            _caption_check = (_msg.get("caption") or "").strip()
+            if (_msg.get("document") and not _txt_check
+                    and not _caption_check.startswith("/")
+                    and uid not in WATERMARK_PENDING
+                    and uid not in MENU_ADD_PENDING
+                    and uid not in MENU_COUNT_PENDING
+                    and uid not in MENU_EDIT_PENDING
+                    and not (uid in IMG_COLLECTION
+                             and IMG_COLLECTION[uid].get("collecting"))):
+                _spawn_task(handle_message(_msg))
+                return
             if uid is not None:
                 _USER_PENDING_QUEUE.setdefault(uid, []).append(update)
                 if len(_USER_PENDING_QUEUE[uid]) > 20:
                     # Safety cap — drop oldest queued item rather than growing unbounded
                     _USER_PENDING_QUEUE[uid].pop(0)
-                elif uid in _USER_QUEUE_RUNNING:
+                elif uid in _USER_QUEUE_RUNNING and _txt_check.startswith("/"):
                     # Aager command akhono cholche - silent wait er bodole
                     # sathe sathe janano hocche je queue te ache (root cause
                     # of "stuck at 0%" reports: /csv silently queued behind a
                     # slow earlier command from same user, no feedback shown).
+                    # Only for an actual command: a plain message/file that
+                    # lands in the queue gets no "waiting" reply (2026-12-23
+                    # many-PDFs spam report).
                     _msg_obj = update.get("message", {})
                     _cid = _msg_obj.get("chat", {}).get("id")
-                    _txt = (_msg_obj.get("text") or "").strip().split()[0] if _msg_obj.get("text") else "command"
+                    _txt = _txt_check.split()[0]
                     _mid = _msg_obj.get("message_id")
                     if _cid:
                         # 2026-11-18 (user request): name the EXACT command
