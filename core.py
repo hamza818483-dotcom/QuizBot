@@ -2539,6 +2539,48 @@ async def auto_click_cache_clear_all():
     await d1_run("DELETE FROM auto_click_cache", [])
 
 
+async def chorcha_token_set(token: str):
+    """Persist the chorcha.net session token in D1 (owner-set via
+    /chorchatoken) so /auto survives CHORCHA_TOKEN env expiry without a
+    redeploy. The value is a secret: never log it, and never let it leak
+    through an exception message."""
+    token = (token or "").strip()
+    if not token:
+        raise ValueError("empty token")
+    try:
+        await _ensure_d1_table(
+            "chorcha_token",
+            "CREATE TABLE IF NOT EXISTS chorcha_token "
+            "(id INTEGER PRIMARY KEY CHECK (id = 1), token TEXT NOT NULL, updated_at INTEGER)",
+        )
+        import time as _t
+        await d1_run(
+            "INSERT INTO chorcha_token (id, token, updated_at) VALUES (1, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET token=excluded.token, updated_at=excluded.updated_at",
+            [token, int(_t.time())],
+        )
+    except Exception as e:
+        logger.warning(f"[chorcha_token] save failed: {type(e).__name__}")
+        raise RuntimeError("chorcha token save failed") from None
+
+
+async def chorcha_token_get() -> str | None:
+    """Owner-set chorcha.net session token from D1, or None. Never logged."""
+    try:
+        await _ensure_d1_table(
+            "chorcha_token",
+            "CREATE TABLE IF NOT EXISTS chorcha_token "
+            "(id INTEGER PRIMARY KEY CHECK (id = 1), token TEXT NOT NULL, updated_at INTEGER)",
+        )
+        rows = await d1_select("SELECT token FROM chorcha_token WHERE id = 1", [])
+        if rows:
+            tok = (rows[0].get("token") or "").strip()
+            return tok or None
+    except Exception as e:
+        logger.warning(f"[chorcha_token] read failed: {type(e).__name__}")
+    return None
+
+
 async def db_get_settings() -> dict:
     try:
         r = await sb_exec(lambda: sb.table("quiz_settings").select("tag,exp_footer,watermark,footer_text").eq("id", 1).execute())

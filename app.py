@@ -31789,6 +31789,38 @@ async def _qbm_build_explanation_for_known_answer(mc: dict, answer_letter: str, 
     return ""
 
 
+async def handle_chorchatoken_command(msg: dict):
+    """Owner-only: /chorchatoken <token> — refresh the chorcha.net session
+    token used by /auto (stored in D1, takes priority over the
+    CHORCHA_TOKEN env var). The token is a secret: the command message is
+    deleted immediately and the value is never logged or echoed back."""
+    chat_id = msg["chat"]["id"]
+    uid = msg.get("from", {}).get("id")
+    # Delete the command message first, whatever happens next, so the
+    # token does not sit in chat history.
+    try:
+        await tg_post("deleteMessage", {"chat_id": chat_id, "message_id": msg.get("message_id")})
+    except Exception:
+        pass
+    if uid != OWNER_ID:
+        return
+    parts = (msg.get("text", "") or "").split(None, 1)
+    token = parts[1].strip().strip('"').strip("'") if len(parts) > 1 else ""
+    # Accept a pasted cookie header / "token=..." form too.
+    if "token=" in token:
+        token = token.split("token=", 1)[1].split(";")[0].strip()
+    if len(token) < 20 or any(c.isspace() for c in token):
+        await send_msg(chat_id, "ব্যবহার: <code>/chorchatoken &lt;token&gt;</code> — chorcha.net-এ login অবস্থায় cookie-র <code>token</code> value-টা দিন।")
+        return
+    try:
+        from core import chorcha_token_set
+        await chorcha_token_set(token)
+    except Exception:
+        await send_msg(chat_id, "❌ Token সেভ করা যায়নি। আবার চেষ্টা করুন।")
+        return
+    await send_msg(chat_id, "✅ Chorcha token সেভ হয়েছে। এখন /auto নতুন session দিয়ে চলবে।")
+
+
 async def handle_auto_command(msg: dict):
     """
     /auto
@@ -41746,7 +41778,7 @@ async def process_update(update: dict):
             _QUEUE_EXEMPT_EXACT = {"/ping", "/error", "/status", "/getid", "/id",
                                      "/keys", "/channelist", "/qlist", "/info", "/info2",
                                      "/stop", "stop", "থামো", "থামাও", "/finish", "finish"}
-            _QUEUE_EXEMPT_PREFIX = ("/csv", "/csvS", "/cancel", "/errors", "/merge",
+            _QUEUE_EXEMPT_PREFIX = ("/csv", "/csvS", "/cancel", "/errors", "/merge", "/chorchatoken",
                                      "/menu", "/pin", "/channel", "/labels")
             if (_txt_check in _QUEUE_EXEMPT_EXACT or _txt_check.lower() in _QUEUE_EXEMPT_EXACT
                     or _txt_check.startswith(_QUEUE_EXEMPT_PREFIX)):
@@ -42595,6 +42627,8 @@ async def handle_message(msg: dict):
         # for every MCQ (answer confirmation + relevant topic/option info,
         # kept within Telegram poll's ~200-char explanation limit) -> new CSV
         _spawn_command_task(uid, handle_ai(msg))
+    elif text.startswith("/chorchatoken"):
+        _spawn_task(handle_chorchatoken_command(msg))
     elif text.startswith("/auto"):
         # /auto = clicks through chorcha.net using user-given button-text
         # labels (one per line), screenshots the final page, runs it

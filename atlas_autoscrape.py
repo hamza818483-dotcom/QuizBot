@@ -32,7 +32,8 @@ wait is hit) the page is considered fully loaded, avoiding a partial
 extract on slow-loading pages.
 
 This module launches a Playwright browser, restores the chorcha.net login
-session from a saved cookie (CHORCHA_TOKEN env var), then executes each
+session from a saved cookie (D1 chorcha_token, set by owner via
+/chorchatoken; CHORCHA_TOKEN env var fallback), then executes each
 step in order (Subject -> Chapter -> Topic -> ... -> input -> Submit).
 After the LAST step of each run, it waits for the page to settle and
 returns that run's final page HTML, which is handed to
@@ -126,12 +127,25 @@ KNOWN_CATEGORY_CARD_URLS = {
 }
 
 
-def _build_cookies_from_token() -> list:
-    """Builds a minimal Playwright cookie list from the CHORCHA_TOKEN env
-    var. Only the auth token is required to restore a logged-in session —
+async def _resolve_chorcha_token() -> str:
+    """D1-stored token first (owner refreshes it with /chorchatoken when the
+    session expires), CHORCHA_TOKEN env var as fallback. Never logged."""
+    try:
+        from core import chorcha_token_get
+        tok = await chorcha_token_get()
+        if tok:
+            return tok
+    except Exception as e:
+        logger.warning(f"[autoscrape] D1 chorcha token read failed: {type(e).__name__}")
+    return os.environ.get("CHORCHA_TOKEN", "").strip()
+
+
+def _build_cookies_from_token(token: str = "") -> list:
+    """Builds a minimal Playwright cookie list from the chorcha session
+    token. Only the auth token is required to restore a logged-in session —
     analytics/ad cookies from the user's original export are intentionally
     dropped (never stored), only the chorcha.net auth token is kept."""
-    token = os.environ.get("CHORCHA_TOKEN", "").strip()
+    token = (token or "").strip()
     if not token:
         return []
     return [{
@@ -1523,10 +1537,10 @@ async def run_auto_click_sequence(
     caller can parse+send that run's CSV right away instead of waiting
     for every run to finish first.
     """
-    cookies = _build_cookies_from_token()
+    cookies = _build_cookies_from_token(await _resolve_chorcha_token())
     if not cookies:
         raise AutoScrapeError(
-            "CHORCHA_TOKEN সেট করা নেই। প্রথমে cookie token env var-এ সেভ করতে হবে।"
+            "Chorcha token সেট করা নেই। Owner /chorchatoken <token> দিয়ে নতুন token সেভ করুন।"
         )
 
     # Split into runs on a line containing only "---"
