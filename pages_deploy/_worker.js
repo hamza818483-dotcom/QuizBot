@@ -6,10 +6,9 @@
 // ⚠️ Deployed as Cloudflare PAGES (not Workers) — HF Space blocks outbound
 // calls to *.workers.dev but allows *.pages.dev. Full reasoning:
 // docs/DEPLOYMENT_SETUP.md ("Why Cloudflare Pages, not Workers").
-// forwardToHF()/RENDER_URL env var = "whatever the current primary bot
-// backend URL is" (usually the HF Space, name is historical).
-// ⚠️ Only forward to ONE backend at a time — never dual-forward to two
-// live bot instances (HF ban risk, see core.py header + DEPLOYMENT.md).
+// Backend is the single HF Space hamza-02/QuizBot.
+// ⚠️ Only forward to this ONE backend — never dual-forward to two
+// live bot instances (ban risk, see core.py header + DEPLOYMENT.md).
 // ⚠️ Any proxy/header change here must explicitly re-check that
 // X-Telegram-Bot-Api-Secret-Token still gets forwarded to the backend —
 // it is NOT part of generic pass-through (see docs/DEPLOYMENT_SETUP.md,
@@ -130,7 +129,7 @@ export default {
                      '/api/leaderboard', '/api/solve-pdf',
                      '/api/tg-image', '/api/new-exam/status'];
     if (HF_ONLY.some(p => url.pathname.startsWith(p))) {
-      const hosts = ['https://hamza-02-quizbot.hf.space', env.RENDER_URL_2].filter(Boolean);
+      const hosts = ['https://hamza-02-quizbot.hf.space'];
       for (const RENDER of hosts) {
         const renderReq = new Request(RENDER + url.pathname + url.search, {
           method: request.method,
@@ -202,7 +201,7 @@ export default {
     // ── /cron-check: Pages Functions e built-in Cron Trigger nai (Workers-only
     // feature), tai GitHub Actions scheduled workflow theke ei endpoint HTTP
     // diye hit kore, jeta ekhoni scheduled() function er shathe hubohu same
-    // failover+keepalive logic run kore. Simple shared-secret diye protect. ──
+    // keepalive logic run kore. Simple shared-secret diye protect. ──
     if (url.pathname === '/cron-check') {
       const provided = url.searchParams.get('key') || request.headers.get('X-Cron-Key') || '';
       const expected = env.CRON_SECRET || '';
@@ -216,7 +215,7 @@ export default {
     return jsonResp({ ok: true, service: 'ATLAS Bot Proxy', version: '2.0' });
   },
 
-  // ── Cron: Render keep-alive + Primary→Secondary failover + daily Supabase→D1 sync ──
+  // ── Cron: HF keep-alive + daily Supabase→D1 sync ──
   // (Pages e ei handler kokhono auto-fire hoy na — /cron-check HTTP route-i
   // actual trigger. Worker-e move korle eta nijei kaj korbe.)
   async scheduled(event, env) {
@@ -225,24 +224,20 @@ export default {
 };
 
 async function runCronCheck(env) {
-    // 2026-11-14 (user request): Render suspended on purpose, HF is now
-    // PRIMARY (same precedence fix as forwardToHF) — was env.RENDER_URL
-    // first, so this ping (and the failover logic below) was checking the
-    // dead Render instance's health instead of HF's.
+    // Single host: hamza-02/QuizBot HF Space.
     const RENDER_URL   = 'https://hamza-02-quizbot.hf.space';
-    const RENDER_URL_2 = env.RENDER_URL_2 || '';
     const BOT_TOKEN     = env.ATLAS_BOT_TOKEN || env.QUIZ_BOT_TOKEN || '';
     const OWNER_ID      = env.OWNER_ID || '';
     const WEBHOOK_SECRET = env.WEBHOOK_SECRET || '';
 
-    // Primary (HF) ping — keeps it from idling/sleeping.
+    // HF ping — keeps it from idling/sleeping.
     let primaryStatus = 0;
     try {
       const r2 = await fetch(RENDER_URL + '/health', { signal: AbortSignal.timeout(10000) });
       primaryStatus = r2.status;
-      console.log(`[cron] Primary (HF) ping: ${r2.status}`);
+      console.log(`[cron] HF ping: ${r2.status}`);
     } catch(e) {
-      console.warn(`[cron] Primary (HF) ping failed: ${e.message}`);
+      console.warn(`[cron] HF ping failed: ${e.message}`);
     }
 
     // ── SaveContentAtlas cross-ping — 15min sleep prevent (internal, no external login needed) ──
@@ -251,81 +246,6 @@ async function runCronCheck(env) {
       console.log(`[cron] SaveContentAtlas ping: ${scaR.status}`);
     } catch(e) {
       console.warn(`[cron] SaveContentAtlas ping failed: ${e.message}`);
-    }
-
-    // ── Confirmed Primary→Secondary failover (independent 2nd system, mirrors GitHub Actions watchdog-1) ──
-    if (RENDER_URL_2 && BOT_TOKEN) {
-      try {
-        // Confirm down: retry twice more (3 total) before acting — avoid false trigger on blip
-        let downCount = primaryStatus === 200 ? 0 : 1;
-        for (let i = 0; i < 2 && downCount > 0; i++) {
-          await new Promise(r => setTimeout(r, 4000));
-          try {
-            const retry = await fetch(RENDER_URL + '/health', { signal: AbortSignal.timeout(10000) });
-            if (retry.status === 200) { downCount = 0; break; }
-            downCount++;
-          } catch (_) { downCount++; }
-        }
-        const primaryConfirmedDown = downCount >= 2; // at least 2 of 3 checks failed
-
-        const webhookInfoRes = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo`);
-        const webhookInfo = await webhookInfoRes.json();
-        const currentUrl = webhookInfo?.result?.url || '';
-        const primaryHost = RENDER_URL.replace(/^https?:\/\//, '');
-        const secondaryHost = RENDER_URL_2.replace(/^https?:\/\//, '');
-
-        if (primaryConfirmedDown && currentUrl.includes(primaryHost)) {
-          // Verify Secondary healthy before switching
-          const secCheck = await fetch(RENDER_URL_2 + '/health', { signal: AbortSignal.timeout(10000) }).catch(() => null);
-          if (secCheck && secCheck.status === 200) {
-            await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/setWebhook`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-              body: `url=${encodeURIComponent(RENDER_URL_2 + '/webhook')}&drop_pending_updates=false&allowed_updates=${encodeURIComponent(JSON.stringify(["message","channel_post","message_reaction","callback_query","poll_answer","chat_member","chat_join_request"]))}` + (WEBHOOK_SECRET ? `&secret_token=${encodeURIComponent(WEBHOOK_SECRET)}` : '')
-            });
-            await new Promise(r => setTimeout(r, 2000));
-            const confirmRes = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo`);
-            const confirmInfo = await confirmRes.json();
-            const confirmedSwitched = (confirmInfo?.result?.url || '').includes(secondaryHost);
-            console.log(`[cron][CF-failover] Primary down confirmed, switch to Secondary: ${confirmedSwitched}`);
-            if (OWNER_ID) {
-              const msg = confirmedSwitched
-                ? `🔄 CF WORKER FAILOVER (independent check)!%0A%0APrimary Render DOWN confirmed by Cloudflare Worker.%0ASecondary te switch hoyeche + verify kora hoyeche.%0A%0APrimary: ${RENDER_URL}%0ASecondary: ${RENDER_URL_2}`
-                : `🚨 CF WORKER FAILOVER ATTEMPT FAILED!%0A%0APrimary DOWN but webhook switch confirm hoyni (CF check).%0ACurrent: ${confirmInfo?.result?.url || 'unknown'}`;
-              await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: `chat_id=${OWNER_ID}&text=${msg}`
-              }).catch(() => {});
-            }
-          } else if (OWNER_ID) {
-            const msg = `🚨 CRITICAL (CF check): BOTH Render DOWN!%0A%0APrimary: ${RENDER_URL}%0ASecondary: ${RENDER_URL_2}%0A%0AManual check needed NOW.`;
-            await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-              body: `chat_id=${OWNER_ID}&text=${msg}`
-            }).catch(() => {});
-          }
-        } else if (!primaryConfirmedDown && currentUrl.includes(secondaryHost)) {
-          // Primary recovered — switch back
-          await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/setWebhook`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: `url=${encodeURIComponent(RENDER_URL + '/webhook')}&drop_pending_updates=false&allowed_updates=${encodeURIComponent(JSON.stringify(["message","channel_post","message_reaction","callback_query","poll_answer","chat_member","chat_join_request"]))}` + (WEBHOOK_SECRET ? `&secret_token=${encodeURIComponent(WEBHOOK_SECRET)}` : '')
-          });
-          console.log('[cron][CF-failover] Primary recovered, switched back');
-          if (OWNER_ID) {
-            const msg = `✅ CF WORKER: PRIMARY RECOVERED!%0A%0AWebhook Primary te switch back hoyeche (Cloudflare independent check).`;
-            await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-              body: `chat_id=${OWNER_ID}&text=${msg}`
-            }).catch(() => {});
-          }
-        }
-      } catch (e) {
-        console.error(`[cron][CF-failover] error: ${e.message}`);
-      }
     }
 
     const SB_URL = 'https://wbdyjpjbczfunyhhmtry.supabase.co';
@@ -508,7 +428,7 @@ async function _fetchPremiumPdfBytes(id, env) {
     }
   }
 
-  const hosts = ['https://hamza-02-quizbot.hf.space', env.RENDER_URL_2].filter(Boolean);
+  const hosts = ['https://hamza-02-quizbot.hf.space'];
   for (const RENDER of hosts) {
     try {
       const r = await fetch(`${RENDER}/api/premium-pdf-view/${id}`, { signal: AbortSignal.timeout(30000) });
@@ -1126,7 +1046,6 @@ async function handleQuizData(request, url, env, ctx) {
     const SB2_URL = 'https://xnkuuzstschdovcyomfk.supabase.co';
     const SB2_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inhua3V1enN0c2NoZG92Y3lvbWZrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI3NTI3NzUsImV4cCI6MjA5ODMyODc3NX0.rD6p4U1fdqnM2M6t7wA3qsMY1p3KEFD2S1WzSIZehW4';
     const RENDER_URL   = 'https://hamza-02-quizbot.hf.space';
-    const RENDER_URL_2 = (env && env.RENDER_URL_2) || '';
 
     function toMcqs(questions) {
       return questions.map(q => ({
@@ -1157,7 +1076,7 @@ async function handleQuizData(request, url, env, ctx) {
     //    ever fresher than the DB layers when a quiz was JUST generated
     //    seconds ago and hasn't been mirrored yet — a single quick attempt
     //    covers that case without punishing the common bot-is-off scenario. ──
-    const renderHosts = [RENDER_URL, RENDER_URL_2].filter(Boolean);
+    const renderHosts = [RENDER_URL];
     for (const host of renderHosts) {
       try {
         const r = await fetch(`${host}/api/exam/${id}`, {
@@ -1363,29 +1282,13 @@ async function handleWebQuiz(request, url, env) {
   }
 }
 async function forwardToHF(request, env) {
-  // v-single-active: per DEPLOYMENT.md, only ONE backend may serve live
-  // Telegram traffic at a time (dual-webhook/dual-instance previously caused
-  // an account ban). PRIMARY is always used; SECONDARY (the old/standby
-  // fallback space) is ONLY tried if PRIMARY genuinely fails -- it must never
-  // receive live traffic on its own turn. The previous round-robin split sent
-  // every-other update to the stale fallback space (broken webhook, 15s+
-  // latency), which silently ate the first attempt of every command until
-  // the user resent it and it happened to land on PRIMARY.
-  const BOT_TOKEN    = env.ATLAS_BOT_TOKEN || env.QUIZ_BOT_TOKEN || '';
-  // 2026-11-14 (user request): Render suspended on purpose, bot now runs
-  // fully on HF — PRIMARY must be HF_SPACE_URL, not RENDER_URL. Previously
-  // RENDER_URL took priority whenever it was set in the CF env, so every
-  // webhook update silently burned ~50s retrying a dead Render instance
-  // and never reached HF at all (502 after retries, Telegram got its 200 OK
-  // from the Worker already so it never resent). RENDER_URL (if still set)
-  // is now only the fallback.
-  const PRIMARY      = ('https://hamza-02-quizbot.hf.space') + '/webhook';
-  const SECONDARY    = env.RENDER_URL_2 ? (env.RENDER_URL_2 + '/webhook') : (env.RENDER_URL ? (env.RENDER_URL + '/webhook') : '');
+  // Single host only: hamza-02/QuizBot. Never forward to a second live
+  // instance (dual-webhook/dual-instance caused a past account ban).
+  const PRIMARY      = 'https://hamza-02-quizbot.hf.space/webhook';
   const TG_API       = `https://api.telegram.org/bot${BOT_TOKEN}`;
   const body = await request.text();
 
   const picked = PRIMARY;
-  const other = SECONDARY || null;
 
   async function tryTarget(target) {
     return await fetch(target, {
@@ -1404,16 +1307,8 @@ async function forwardToHF(request, env) {
     if (r.ok) return new Response('OK');
     throw new Error(`status ${r.status}`);
   } catch (e) {
-    console.warn(`[webhook] ${picked} failed (${e.message}), trying fallback...`);
-    if (other) {
-      try {
-        const r2 = await tryTarget(other);
-        if (r2.ok) return new Response('OK');
-      } catch (e2) {
-        console.warn(`[webhook] fallback ${other} also failed:`, e2.message);
-      }
-    }
-    // No second instance (or it also failed) — retry the SAME target with
+    console.warn(`[webhook] ${picked} failed (${e.message}), retrying same host...`);
+    // Retry the SAME target with
     // growing waits before giving up. Common single-instance case: HF Space
     // was asleep/cold on the first hit (timeout/connection refused mid-boot).
     // A cold HF Docker Space can take well over 60s to fully boot (image

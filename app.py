@@ -45079,16 +45079,14 @@ async def _webhook_healer_task() -> None:
 
     ⚠️ HF/Telegram ToS GUARDRAIL — READ BEFORE EDITING ⚠️
     Only ONE host (CF proxy target OR a direct HF/Render URL) may ever be the
-    live Telegram webhook at the same time. Two bot instances (e.g. primary
-    HF Space + fallback HF Space, or HF + Render) BOTH polling/webhooking
+    live Telegram webhook at the same time. Two bot instances (e.g. two
+    HF Spaces, or HF + Render) BOTH polling/webhooking
     Telegram concurrently for the same BOT_TOKEN caused a real Telegram
     account ban in the past (see DEPLOYMENT.md, docs/DEPLOYMENT_SETUP.md).
     This task's whole job is to make sure exactly one webhook URL is set —
     never add logic here (or anywhere else) that calls setWebhook against a
-    second/fallback host "just in case" or "for redundancy" while the
-    primary is still active. Fallback hosts (see DEPLOYMENT.md's
-    hamza-02/QuizBot vs test02-HF05/QuizBot) must stay code-synced only,
-    with their webhook NOT set, until a human deliberately switches primary."""
+    second host "just in case" or "for redundancy". The single host is
+    hamza-02/QuizBot (see DEPLOYMENT.md); there is no standby Space."""
     await asyncio.sleep(120)
     logger.info("[App] Webhook healer task started")
     _REQUIRED_UPDATES = {"message", "callback_query", "poll_answer", "chat_member", "chat_join_request"}

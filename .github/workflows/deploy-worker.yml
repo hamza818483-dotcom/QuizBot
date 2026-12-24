@@ -7,7 +7,7 @@ name: Deploy atlasquizbotpro Worker to Cloudflare
 # Scripts:Edit permission required on the token.
 #
 # IMPORTANT: this worker uses a D1 binding (DB) and env vars
-# (ATLAS_BOT_TOKEN/QUIZ_BOT_TOKEN, D1_TOKEN, RENDER_URL, RENDER_URL_2,
+# (ATLAS_BOT_TOKEN/QUIZ_BOT_TOKEN, D1_TOKEN, RENDER_URL,
 # OWNER_ID) configured on the Cloudflare dashboard for atlasquizbotpro.
 # wrangler deploy with --name only pushes code; it does NOT create or
 # touch bindings on an existing worker with no wrangler.toml, so existing

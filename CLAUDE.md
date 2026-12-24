@@ -55,7 +55,7 @@ Two real account bans have already happened on this project. Both are
 
 1. **Dual-webhook / dual-live-instance ban (Telegram, via HF+Render).**
    Running two deployed instances (two hosts, e.g. HF Space + Render, or
-   primary + fallback HF Space) with the Telegram webhook effectively live
+   two HF Spaces) with the Telegram webhook effectively live
    on both at once got the bot account banned. Guardrail comments are
    already in place at `core.py` (module header), `app.py`
    (`_webhook_healer_task`, `startup()`), and `pages_deploy/_worker.js`

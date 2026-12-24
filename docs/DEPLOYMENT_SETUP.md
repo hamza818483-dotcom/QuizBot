@@ -8,7 +8,7 @@ _Last updated: 2026-07-08 — after HF + Cloudflare Pages migration_
 Telegram → CF Pages (quizbot.pages.dev) /webhook → forwards to → HF Space (hamza-02-quizbot.hf.space)
 ```
 
-- **Bot code runs on:** Hugging Face Space `hamza-02/QuizBot` (primary, currently active)
+- **Bot code runs on:** Hugging Face Space `hamza-02/QuizBot` (the only host)
 - **Proxy layer:** Cloudflare Pages project `quizbot` (NOT Cloudflare Workers — see "Why Pages not Workers" below)
 - **Fallback option:** Render service (suspended, kept ready for manual failover)
 - **Database:** Supabase (primary `wbdyjpjbczfunyhhmtry.supabase.co`, secondary `SB2_URL/SB2_KEY` hardcoded fallback in code)
@@ -58,7 +58,7 @@ CF_WORKER_URL         → https://quizbot.pages.dev
 HF_SPACE_URL          → https://hamza-02-quizbot.hf.space
 ATLASBOT_URL
 OWNER_ID
-RENDER_URL            → currently https://hamza-02-quizbot.hf.space (see failover section)
+RENDER_URL            → https://hamza-02-quizbot.hf.space
 RUNNING_ON            → HuggingFace Space
 ```
 
@@ -77,11 +77,9 @@ Not used anywhere in code (safe to ignore): `WEBHOOK_URL`, `OPENROUTER_MODELS`
 ### Cloudflare Pages project variables (Settings → Environment variables)
 ```
 ATLAS_BOT_TOKEN   (same value as BOT_TOKEN)
-RENDER_URL        → points to whichever backend is currently primary
-                    (HF: https://hamza-02-quizbot.hf.space)
+RENDER_URL        → the bot host (HF: https://hamza-02-quizbot.hf.space)
                     (Render: https://quizbot-zo6x.onrender.com)
                     ⚠️ ALWAYS include https:// — missing protocol breaks fetch() silently
-RENDER_URL_2      → leave empty (no secondary needed currently)
 OWNER_ID
 D1_TOKEN
 ```
@@ -130,7 +128,7 @@ depend on the bot process being alive to detect the bot being down):
 
 | Workflow | Interval | Purpose |
 |---|---|---|
-| `watchdog-1.yml` | 5 min | Confirmed-down check (3 retries) + auto-failover to `RENDER_URL_2` if set |
+| `watchdog-1.yml` | 5 min | Confirmed-down check (3 retries) |
 | `watchdog-2.yml` | 8 min | Independent ping, offset timing |
 | `watchdog-3.yml` | 13 min | Independent ping, offset timing |
 | `watchdog-backup-a.yml` | 6 min | Pings + checks if watchdog-1/2/3 failed last run, re-triggers them if so |
