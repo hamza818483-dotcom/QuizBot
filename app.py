@@ -9296,7 +9296,7 @@ async def db_get_live_results(session_id: str) -> list:
     try:
         r = await sb_exec(lambda: sb.table("live_quiz_results").select("*")\
             .eq("session_id", session_id)\
-            .order("score", desc=True).execute())
+            .order("score", desc=True).limit(100).execute())
         return r.data or []
     except:
         return []
@@ -16328,7 +16328,7 @@ async def handle_info2(msg: dict):
         users = await sb_exec(lambda: sb.table("pdf_users").select("user_id", count="exact").execute())
         sessions = await sb_exec(lambda: sb.table("pdf_sessions").select("id", count="exact").execute())
         web_exams = await sb_exec(lambda: sb.table("web_exam_results").select("id", count="exact").execute())
-        top_r = await sb_exec(lambda: sb.table("web_exam_results").select("user_name, user_id").execute())
+        top_r = await sb_exec(lambda: sb.table("web_exam_results").select("user_name, user_id").limit(5000).execute())
         top_counts = {}
         for row in (top_r.data or []):
             uid_r = row["user_id"]
@@ -44609,7 +44609,7 @@ async def handle_poll_leaderboard(cache_id: str, uid: int, chat_id: int):
         if cache and cache.get("is_new_gen"):
             await send_msg(chat_id, "❌ New Quiz/Exam এ leaderboard নেই!")
             return
-        r = await sb_exec(lambda: sb.table("web_exam_leaderboard").select("*")\
+        r = await sb_exec(lambda: sb.table("web_exam_leaderboard").select("user_id,user_name,final_score,total,correct,topic,page_number")\
             .eq("cache_id", cache_id).order("final_score", desc=True).limit(50).execute())
         lb = r.data or []
         if not lb:
@@ -44893,7 +44893,7 @@ async def get_leaderboard(cache_id: str):
         cache = await db_get_mcq_cache(cache_id)
         if cache and cache.get("is_new_gen"):
             return JSONResponse({"ok": True, "disabled": True, "data": []})
-        r = await sb_exec(lambda: sb.table("web_exam_leaderboard").select("*")\
+        r = await sb_exec(lambda: sb.table("web_exam_leaderboard").select("user_id,user_name,final_score,total,correct,topic,page_number")\
             .eq("cache_id", cache_id).order("final_score", desc=True).limit(50).execute())
         if r.data:
             return JSONResponse({"ok": True, "data": r.data})
