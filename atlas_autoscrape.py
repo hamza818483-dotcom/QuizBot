@@ -126,6 +126,52 @@ async def _topicwise_state(page, target):
                 "questions": 0, "bodyLen": 0, "selected": False}
 
 
+async def _topicwise_back_to_subjects(page, target):
+    """Topicwise page may open with a default subject (e.g. Bangla)
+    already selected: chapter pills (গদ্য/পদ্য...) show, subject row is
+    gone, only a back pill with the default subject name remains.
+    Click that back pill to restore the subject row, then caller
+    searches for the target subject normally."""
+    try:
+        clicked = await _bounded_evaluate(page, """(target) => {
+            const norm = s => (s || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
+            const strip = s => norm(s).replace(/^[\u2190\u2192<\u2039\u00ab\\s]+/, '').replace(/[\u2190\u2192>\u203a\u00bb\\s]+$/, '').trim();
+            const subjects = ['বাংলা','English','পদার্থবিজ্ঞান','রসায়ন','জীববিজ্ঞান','উচ্চতর গণিত','সাধারণ গণিত','সাধারণ জ্ঞান','তথ্য ও যোগাযোগ প্রযুক্তি','মানসিক দক্ষতা'];
+            const wanted = norm(target);
+            const visible = el => { const r = el.getBoundingClientRect(); const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden'; };
+            let best = null;
+            for (const el of document.querySelectorAll('button, a, [role="button"], div, span, li')) {
+                if (!visible(el)) continue;
+                const r = el.getBoundingClientRect();
+                if (r.top > 500 || r.width > 320 || r.height > 80) continue;
+                const t = strip(el.textContent);
+                if (!subjects.includes(t) || t === wanted) continue;
+                const area = r.width * r.height;
+                if (!best || area < best.area) best = {el, area, t};
+            }
+            if (!best) return null;
+            let node = best.el;
+            for (let i = 0; i < 4 && node; i++) {
+                if (node.tagName === 'BUTTON' || node.tagName === 'A' || node.getAttribute('role') === 'button') break;
+                node = node.parentElement;
+            }
+            (node || best.el).scrollIntoView({block: 'center', inline: 'center'});
+            (node || best.el).click();
+            return best.t;
+        }""", target, timeout=10)
+    except Exception:
+        return False
+    if not clicked:
+        return False
+    logger.info(f"[/auto] topicwise default subject {clicked!r} back pill clicked, waiting subject row")
+    for _ in range(20):
+        await page.wait_for_timeout(500)
+        st = await _topicwise_state(page, target)
+        if st.get("countTab"):
+            return True
+    return True
+
 
 # Some category cards (একাডেমিক / মূলবই / মেডিকেল / ভার্সিটি 'ক') render as a
 # single flattened image with the label baked in, AND their internal URL
@@ -851,6 +897,8 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                     processed_subs.append(sub)
                     logger.info(f"[/auto] step {i}/{total} sub={sub!r}: already selected (back pill + chapter/question present), skipping subject search")
                     continue
+                if not _st.get("countTab") and _st.get("chapterChips"):
+                    await _topicwise_back_to_subjects(page, sub)
             match_method = None
             locator = page.get_by_text(sub, exact=True).first
             try:
