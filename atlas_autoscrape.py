@@ -156,9 +156,9 @@ async def _topicwise_pill_debug(page, target):
     """Rect/scroll/viewport/elementFromPoint snapshot for /error debug."""
     try:
         return await _bounded_evaluate(page, """(target) => {
-            const norm = s => (s || '').normalize('NFC').replace(/\s+/g, ' ').trim();
+            const norm = s => (s || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
             const wanted = norm(target);
-            const esc = wanted.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const esc = wanted.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
             const countRe = new RegExp('^' + esc + '\\s*\\([0-9\u09e6-\u09ef]+\\)$');
             let best = null;
             for (const el of document.querySelectorAll('button, a, [role="button"], div, span, li')) {
@@ -193,9 +193,9 @@ async def _topicwise_pointer_click(page, target):
     .click()/mouse at off-screen centre but respond to pointer events."""
     try:
         return await _bounded_evaluate(page, """(target) => {
-            const norm = s => (s || '').normalize('NFC').replace(/\s+/g, ' ').trim();
+            const norm = s => (s || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
             const wanted = norm(target);
-            const esc = wanted.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const esc = wanted.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
             const countRe = new RegExp('^' + esc + '\\s*\\([0-9\u09e6-\u09ef]+\\)$');
             let best = null;
             for (const el of document.querySelectorAll('button, a, [role="button"], div, span, li')) {
@@ -231,9 +231,9 @@ async def _topicwise_real_click(page, target):
     viewport, then real mouse click at centre. Returns True if clicked."""
     for _ in range(12):
         pos = await _bounded_evaluate(page, """(target) => {
-            const norm = s => (s || '').normalize('NFC').replace(/\s+/g, ' ').trim();
+            const norm = s => (s || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
             const wanted = norm(target);
-            const esc = wanted.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const esc = wanted.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
             const countRe = new RegExp('^' + esc + '\\s*\\([0-9\u09e6-\u09ef]+\\)$');
             let best = null;
             for (const el of document.querySelectorAll('button, a, [role="button"], div, span, li')) {
@@ -1609,9 +1609,13 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                         _st = await _topicwise_state(page, sub)
                         if _st.get("selected"):
                             return True
+                        _post_chips = _st.get("chapterChips") or []
+                        if _post_chips and _post_chips != (_pre_state.get("chapterChips") or []) and \
+                                not any(c.startswith(sub) for c in _post_chips) and _st.get("questions"):
+                            return True
                         if _pre_state.get("countTab") and not _st.get("countTab") and (
                                 _st.get("backPill") or _st.get("chevronBack") or _st.get("svgBack")
-                                or _st.get("chapterChips") != _pre_state.get("chapterChips")):
+                                or _post_chips != (_pre_state.get("chapterChips") or [])):
                             return True
                     else:
                         try:
@@ -1658,7 +1662,9 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                               pass
                           else:
                             _st = await _topicwise_state(page, sub)
-                            if _st.get("selected"):
+                            _post_chips = _st.get("chapterChips") or []
+                            if _st.get("selected") or (_post_chips and _post_chips != (_pre_state.get("chapterChips") or [])
+                                    and not any(c.startswith(sub) for c in _post_chips) and _st.get("questions")):
                               pass  # chapter/question present = success
                             else:
                               logger.error(f"[/auto] topicwise verify FAIL sub={sub!r} pre={_pre_state} post={_st} pill={await _topicwise_pill_debug(page, sub)}")
