@@ -126,6 +126,47 @@ async def _topicwise_state(page, target):
                 "questions": 0, "bodyLen": 0, "selected": False}
 
 
+async def _subject_row_present(page):
+    """True if >=2 known-subject count pills visible (topicwise subject row)."""
+    try:
+        return await _bounded_evaluate(page, """() => {
+            const norm = s => (s || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
+            const subjects = ['বাংলা','English','পদার্থবিজ্ঞান','রসায়ন','রসায়ন','জীববিজ্ঞান','উচ্চতর গণিত','সাধারণ গণিত','সাধারণ জ্ঞান','তথ্য ও যোগাযোগ প্রযুক্তি','মানসিক দক্ষতা'];
+            let n = 0; const seen = new Set();
+            for (const el of document.querySelectorAll('button, a, [role="button"], div, span, li')) {
+                const r = el.getBoundingClientRect();
+                if (!r.width || !r.height) continue;
+                const t = norm(el.textContent);
+                for (const sub of subjects) {
+                    if (new RegExp('^' + sub.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&') + '\\s*\\([0-9০-৯]+\\)$').test(t) && !seen.has(sub)) { seen.add(sub); n++; }
+                }
+            }
+            return n >= 2;
+        }""", timeout=10)
+    except Exception:
+        return False
+
+
+async def _topicwise_recover_subject_row(page, target):
+    """Wrong/default topicwise page (chapter pills, no subject row):
+    back-pill first; if still no subject row, go back and re-click the
+    টপিক ভিত্তিক প্রশ্ন segment fresh (bypasses any poisoned click-cache)."""
+    await _topicwise_back_to_subjects(page, target)
+    if await _subject_row_present(page):
+        return True
+    try:
+        await page.go_back(wait_until="domcontentloaded", timeout=15000)
+        await page.wait_for_timeout(1500)
+        loc = page.get_by_text("টপিক ভিত্তিক প্রশ্ন", exact=True).first
+        await loc.wait_for(state="visible", timeout=10000)
+        await loc.click(timeout=10000)
+        await page.wait_for_timeout(2000)
+    except Exception as e:
+        logger.warning(f"[/auto] topicwise recover reclick failed: {e}")
+        return False
+    return await _subject_row_present(page)
+
+
 async def _topicwise_back_to_subjects(page, target):
     """Topicwise page may open with a default subject (e.g. Bangla)
     already selected: chapter pills (গদ্য/পদ্য...) show, subject row is
@@ -150,7 +191,16 @@ async def _topicwise_back_to_subjects(page, target):
                 const area = r.width * r.height;
                 if (!best || area < best.area) best = {el, area, t};
             }
-            if (!best) return null;
+            if (!best) {
+                for (const el of document.querySelectorAll('button, a, [role="button"], div, span')) {
+                    if (!visible(el)) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.top > 500 || r.width > 80 || r.height > 80) continue;
+                    const t = norm(el.textContent);
+                    if (['<','\u2039','\u2190','\u00ab'].includes(t)) { el.click(); return 'chevron-back'; }
+                }
+                return null;
+            }
             let node = best.el;
             for (let i = 0; i < 4 && node; i++) {
                 if (node.tagName === 'BUTTON' || node.tagName === 'A' || node.getAttribute('role') === 'button') break;
@@ -859,11 +909,17 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
             # this exact page, skip straight to navigating there instead
             # of re-running the whole exact/JS/partial/fuzzy chain.
             _cache_from_url = page.url
+            # Cache key includes step context (preceding labels): the same
+            # label on a different bank/context must never reuse a target
+            # cached elsewhere (poisoned টপিক ভিত্তিক প্রশ্ন -> wrong archive).
+            _cache_label = (" > ".join(processed_subs) + " :: " + sub) if processed_subs else sub
             try:
                 from core import auto_click_cache_get
-                _cached_target = await asyncio.wait_for(auto_click_cache_get(_cache_from_url, sub), timeout=10)
+                _cached_target = await asyncio.wait_for(auto_click_cache_get(_cache_from_url, _cache_label), timeout=10)
             except Exception:
                 _cached_target = None
+            if sub == "টপিক ভিত্তিক প্রশ্ন":
+                _cached_target = None  # always fresh-click segment; cached archive URL may be poisoned
             if _cached_target:
                 try:
                     await page.goto(_cached_target, wait_until="domcontentloaded", timeout=20000)
@@ -881,6 +937,12 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                         _body_len = 999  # evaluate failed -- don't block on this check
                     if _body_len < 20:
                         raise RuntimeError(f"cached target looks empty/broken (body length {_body_len})")
+                    if "টপিক ভিত্তিক প্রশ্ন" in processed_subs and not await _subject_row_present(page):
+                        _stc = await _topicwise_state(page, sub)
+                        if not _stc.get("selected"):
+                            await page.goto(_cache_from_url, wait_until="domcontentloaded", timeout=20000)
+                            await page.wait_for_timeout(1200)
+                            raise RuntimeError("cached target wrong page (no topicwise subject row), reclicking fresh")
                     processed_subs.append(sub)
                     logger.info(f"[/auto] step {i}/{total} sub={sub!r}: matched via click-cache -> {_cached_target}")
                     continue
@@ -898,7 +960,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                     logger.info(f"[/auto] step {i}/{total} sub={sub!r}: already selected (back pill + chapter/question present), skipping subject search")
                     continue
                 if not _st.get("countTab") and _st.get("chapterChips"):
-                    await _topicwise_back_to_subjects(page, sub)
+                    await _topicwise_recover_subject_row(page, sub)
             match_method = None
             locator = page.get_by_text(sub, exact=True).first
             try:
@@ -1460,10 +1522,12 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
             # actually started -- caching it would create a useless
             # self-loop entry that later gets served instead of doing real
             # navigation, silently stranding future runs on the wrong page.
-            if page.url != _cache_from_url:
+            if sub == "টপিক ভিত্তিক প্রশ্ন" and not await _subject_row_present(page):
+                logger.warning(f"[/auto] step {i}/{total} sub={sub!r}: landed without subject row, NOT caching target {page.url}")
+            elif page.url != _cache_from_url:
                 try:
                     from core import auto_click_cache_set
-                    await asyncio.wait_for(auto_click_cache_set(_cache_from_url, sub, page.url), timeout=10)
+                    await asyncio.wait_for(auto_click_cache_set(_cache_from_url, _cache_label, page.url), timeout=10)
                 except Exception as e:
                     logger.warning(f"[/auto] auto_click_cache_set failed for {sub!r}: {e}")
             else:
