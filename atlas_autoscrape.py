@@ -180,7 +180,7 @@ async def _expand_all_ai_explanations(page, per_click_wait_ms: int = 300, max_wa
     captured and the CSV still goes out.
     """
     import time as _time
-    _deadline = _time.monotonic() + 240  # hard cap for the whole step
+    _deadline = _time.monotonic() + 150  # hard cap for the whole step
 
     async def _report(done, total, text):
         if progress_cb:
@@ -220,6 +220,27 @@ async def _expand_all_ai_explanations(page, per_click_wait_ms: int = 300, max_wa
     await _report(total - len(ai_indices), total,
                   f"ব্যাখ্যা বাটন যাচাই হচ্ছে... {total - len(ai_indices)}/{total}টা বাটন")
     if not ai_indices:
+        # Plain ব্যাখ্যা lazy-loads on click -- bounded poll so CSV
+        # capture does not race ahead of the content (max ~15s).
+        for _ in range(15):
+            await page.wait_for_timeout(1000)
+            try:
+                filled = await asyncio.wait_for(page.evaluate(
+                    """() => {
+                        const btns = Array.from(document.querySelectorAll('button'))
+                            .filter(b => (b.innerText || '').includes('ব্যাখ্যা'));
+                        let n = 0;
+                        for (const b of btns) {
+                            const sec = b.closest('section');
+                            if (sec && (sec.innerText || '').length - (b.innerText || '').length > 15) n++;
+                        }
+                        return n;
+                    }"""), timeout=15)
+            except Exception:
+                break
+            await _report(filled, total, f"ব্যাখ্যা লোড হচ্ছে... {filled}/{total}")
+            if filled >= total:
+                break
         return
 
     async def _click_batch(indices):
@@ -1098,7 +1119,25 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                 # matchers above ran. Wait a bit longer and retry the
                 # JS-normalized (exact/data-event) + count-chip matchers
                 # once more before declaring NOT FOUND.
-                await page.wait_for_timeout(6000)
+                # Lazy/virtualized lists (e.g. JU D set cards) may not
+                # render the target until scrolled into view -- scroll
+                # the whole page stepwise first, then search again.
+                try:
+                    await page.evaluate("""
+                        async () => {
+                            const step = Math.max(300, window.innerHeight * 0.6);
+                            let y = 0;
+                            while (y < document.body.scrollHeight) {
+                                y += step;
+                                window.scrollTo(0, y);
+                                await new Promise(r => setTimeout(r, 200));
+                            }
+                            window.scrollTo(0, 0);
+                        }
+                    """)
+                except Exception:
+                    pass
+                await page.wait_for_timeout(3000)
                 try:
                     element_handle = await page.evaluate_handle(
                         """(target) => {
@@ -1237,7 +1276,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
     try:
         await asyncio.wait_for(
             _expand_all_ai_explanations(page, progress_cb=progress_cb, run_no=run_no, run_total=run_total),
-            timeout=300)
+            timeout=180)
     except AutoScrapeError:
         raise
     except Exception as e:
@@ -1554,10 +1593,23 @@ async def run_auto_click_sequence(
                 # full step sequence for every run; slower per-run but
                 # matches the reliability of a standalone /auto run.
                 try:
-                    await page.goto(CHORCHA_BASE_URL, wait_until="domcontentloaded", timeout=20000)
-                except Exception:
-                    await page.goto(CHORCHA_BASE_URL, wait_until="domcontentloaded", timeout=20000)
-                await page.wait_for_timeout(SETTLE_WAIT_MS)
+                    if page.is_closed():
+                        page = await context.new_page()
+                    try:
+                        await page.goto(CHORCHA_BASE_URL, wait_until="domcontentloaded", timeout=20000)
+                    except Exception:
+                        await page.goto(CHORCHA_BASE_URL, wait_until="domcontentloaded", timeout=20000)
+                    await page.wait_for_timeout(SETTLE_WAIT_MS)
+                except Exception as e:
+                    logger.error(f"[/auto] run {run_no}/{run_total} start-page failed, continuing: {e}")
+                    run_failures.append((run_no, f"রান {run_no}/{run_total} শুরু ব্যর্থ: {e}"))
+                    if on_run_error:
+                        try:
+                            await on_run_error(f"রান {run_no}/{run_total} শুরু ব্যর্থ: {e}", run_no, run_total)
+                        except Exception:
+                            pass
+                    prev_run_lines = run_lines
+                    continue
 
                 # Per-run isolation (2026-12-25 JU D fix): one run
                 # failing (button not found, timeout, ...) must NOT
