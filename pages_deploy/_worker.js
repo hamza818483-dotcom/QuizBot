@@ -1285,7 +1285,6 @@ async function forwardToHF(request, env) {
   // Single host only: hamza-02/QuizBot. Never forward to a second live
   // instance (dual-webhook/dual-instance caused a past account ban).
   const PRIMARY      = 'https://hamza-02-quizbot.hf.space/webhook';
-  const TG_API       = `https://api.telegram.org/bot${BOT_TOKEN}`;
   const body = await request.text();
 
   const picked = PRIMARY;
