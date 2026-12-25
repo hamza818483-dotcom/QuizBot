@@ -2365,6 +2365,109 @@ async def auto_csv_download(file_id: str, request: Request):
                     headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
+# /api/auto/run state (2026-12-25 AFMC hang): the old endpoint was
+# fire-and-forget -- no run_id, no status/error surface, no cancel, and
+# parallel API runs shared OWNER_ID chat state (CANCEL_FLAGS / active-job
+# label / progress message), so a second run clear_cancel()d the first and
+# two Chromium instances fought on the Space. Now: one API run at a time
+# (409 while busy, Telegram per-user queue untouched), every run tracked
+# here, and /api/auto/status|error|cancel expose/control it.
+_AUTO_API_STATE = {"current": None, "task": None}
+
+def _auto_api_note(stage=None, **kw):
+    cur = _AUTO_API_STATE.get("current")
+    if not cur or cur.get("status") not in ("running", "cancelling"):
+        return
+    if stage:
+        cur["stage"] = str(stage)[:300]
+    cur.update(kw)
+    cur["updated_at"] = time.time()
+
+def _auto_api_public(cur):
+    if not cur:
+        return None
+    out = {k: v for k, v in cur.items()}
+    now = time.time()
+    out["elapsed_s"] = round((cur.get("finished_at") or now) - cur["started_at"], 1)
+    out["stage_age_s"] = round(now - cur.get("updated_at", cur["started_at"]), 1)
+    return out
+
+async def _auto_api_worker(run_id, msg):
+    cur = _AUTO_API_STATE["current"]
+    try:
+        await handle_auto_command(msg)
+        if cur and cur.get("run_id") == run_id and cur.get("status") == "running":
+            cur["status"] = "done"
+            cur["stage"] = cur.get("stage") or "done"
+    except asyncio.CancelledError:
+        if cur and cur.get("run_id") == run_id:
+            cur["status"] = "cancelled"
+            cur["error"] = cur.get("error") or "cancelled via /api/auto/cancel or /cancel"
+        logger.warning(f"[auto-api] run {run_id} cancelled")
+    except Exception as e:
+        if cur and cur.get("run_id") == run_id:
+            cur["status"] = "error"
+            cur["error"] = f"{type(e).__name__}: {e}"[:500]
+        logger.exception(f"[auto-api] run {run_id} crashed: {e}")
+    finally:
+        if cur and cur.get("run_id") == run_id:
+            cur["finished_at"] = time.time()
+            cur["updated_at"] = cur["finished_at"]
+
+@app.get("/api/auto/status")
+async def auto_status_api(request: Request):
+    if not _auto_csv_authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=403)
+    task = _AUTO_API_STATE.get("task")
+    return JSONResponse({
+        "ok": True,
+        "running": bool(task and not task.done()),
+        "run": _auto_api_public(_AUTO_API_STATE.get("current")),
+        "active_job_label": ACTIVE_JOB_LABEL.get(OWNER_ID),
+        "owner_status": (_USER_LAST_STATUS.get(OWNER_ID) if "_USER_LAST_STATUS" in globals() else None),
+        "active_jobs": (_active_jobs.get("count", 0) if "_active_jobs" in globals() else None),
+    })
+
+@app.get("/api/auto/error")
+async def auto_error_api(request: Request):
+    if not _auto_csv_authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=403)
+    cur = _AUTO_API_STATE.get("current") or {}
+    return JSONResponse({"ok": True, "run_id": cur.get("run_id"),
+                         "status": cur.get("status"), "stage": cur.get("stage"),
+                         "error": cur.get("error"),
+                         "finished_at": cur.get("finished_at")})
+
+@app.post("/api/auto/cancel")
+async def auto_cancel_api(request: Request):
+    if not _auto_csv_authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=403)
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    cur = _AUTO_API_STATE.get("current")
+    task = _AUTO_API_STATE.get("task")
+    want = (data or {}).get("run_id")
+    if want and cur and want != cur.get("run_id"):
+        return JSONResponse({"ok": False, "error": "run_id mismatch",
+                             "run": _auto_api_public(cur)}, status_code=409)
+    if not task or task.done():
+        # No API task: still flag the owner chat so a Telegram-started
+        # /auto stops at its next progress/heartbeat check.
+        CANCEL_FLAGS[OWNER_ID] = True
+        return JSONResponse({"ok": True, "cancelled": False,
+                             "note": "no API run active; owner cancel flag set",
+                             "active_job_label": ACTIVE_JOB_LABEL.get(OWNER_ID),
+                             "run": _auto_api_public(cur)})
+    if cur:
+        cur["status"] = "cancelling"
+        cur["updated_at"] = time.time()
+    CANCEL_FLAGS[OWNER_ID] = True
+    task.cancel()
+    return JSONResponse({"ok": True, "cancelled": True,
+                         "run": _auto_api_public(cur)})
+
 @app.post("/api/auto/run")
 async def auto_run_api(request: Request):
     if not _auto_csv_authorized(request):
@@ -2380,9 +2483,32 @@ async def auto_run_api(request: Request):
         text = "/auto\n" + text
     if not text:
         return JSONResponse({"error": "text or lines required"}, status_code=400)
+    task = _AUTO_API_STATE.get("task")
+    if task and not task.done():
+        return JSONResponse({"ok": False, "error": "auto run already running",
+                             "run": _auto_api_public(_AUTO_API_STATE.get("current"))},
+                            status_code=409)
+    busy_label = ACTIVE_JOB_LABEL.get(OWNER_ID)
+    if busy_label:
+        # API runs act as OWNER_ID and share its cancel flag/progress
+        # state; starting beside a Telegram job corrupts both. The
+        # Telegram queue itself is not touched -- caller retries later.
+        return JSONResponse({"ok": False, "error": "owner job already running",
+                             "active_job_label": busy_label}, status_code=409)
+    import uuid as _uuid
+    run_id = _uuid.uuid4().hex[:12]
+    run_count = sum(1 for l in text.splitlines() if l.strip() in ("---", "***")) + 1
+    _AUTO_API_STATE["current"] = {
+        "run_id": run_id, "status": "running", "stage": "accepted",
+        "error": None, "run_count": run_count, "csv_saved": 0,
+        "started_at": time.time(), "updated_at": time.time(),
+        "finished_at": None,
+        "steps_preview": [l.strip()[:80] for l in text.splitlines()[1:6]],
+    }
     msg = {"chat": {"id": OWNER_ID}, "from": {"id": OWNER_ID}, "text": text, "message_id": 0}
-    asyncio.create_task(handle_auto_command(msg))
-    return JSONResponse({"ok": True, "accepted": True})
+    _AUTO_API_STATE["task"] = asyncio.create_task(_auto_api_worker(run_id, msg))
+    return JSONResponse({"ok": True, "accepted": True, "run_id": run_id,
+                         "run_count": run_count})
 
 @app.post("/api/gemini-proxy")
 async def gemini_proxy(request: Request):
@@ -31977,11 +32103,28 @@ async def handle_auto_command(msg: dict):
         return
 
     if not os.environ.get("CHORCHA_TOKEN", "").strip():
-        await send_msg(chat_id, "❌ CHORCHA_TOKEN সেট করা নেই — আগে login session token env var-এ সেভ করতে হবে।")
-        return
+        # Token may live only in D1 (/chorchatoken) -- the scraper resolves
+        # D1 first, so this gate must not kill the run on env alone.
+        _d1_tok = None
+        try:
+            from core import chorcha_token_get as _ctg
+            _d1_tok = await asyncio.wait_for(_ctg(), timeout=10)
+        except Exception:
+            _d1_tok = None
+        if not _d1_tok:
+            _auto_api_note("chorcha token missing", error="CHORCHA_TOKEN env + D1 token both missing")
+            try:
+                await asyncio.wait_for(send_msg(chat_id, "❌ Chorcha token সেট করা নেই — /chorchatoken দিয়ে token সেভ করো।"), timeout=30)
+            except Exception:
+                pass
+            return
 
     run_count = sum(1 for l in lines if l.strip() in ("---", "***")) + 1
-    status = await send_msg(chat_id, f"🌐 <b>ATLAS AutoScrape</b>\n[{_mhtml_progress_bar(0)}] 0%\nশুরু হচ্ছে... ({run_count}টা run)", parse_mode="HTML")
+    try:
+        status = await asyncio.wait_for(send_msg(chat_id, f"🌐 <b>ATLAS AutoScrape</b>\n[{_mhtml_progress_bar(0)}] 0%\nশুরু হচ্ছে... ({run_count}টা run)", parse_mode="HTML"), timeout=30)
+    except Exception as _se:
+        logger.warning(f"[/auto] owner status message failed ({_se}) -- continuing without progress message")
+        status = None
     status_msg_id = status.get("result", {}).get("message_id") if isinstance(status, dict) else None
 
     _start_time = time.time()
@@ -32001,6 +32144,7 @@ async def handle_auto_command(msg: dict):
         return datetime.fromtimestamp(ts, _tz).strftime("%I:%M:%S %p")
 
     _last_edit_at = {"t": 0.0}
+    _edit_task = {"t": None}  # in-flight progress edit; new edits coalesce
     _completed_steps = []  # list of "✅ label" lines that stay visible once done
     _last_seen_label = {"v": None}
     _last_seen_stage = {"v": None}
@@ -32040,6 +32184,7 @@ async def handle_auto_command(msg: dict):
         # handler below, which already sends a clean message and returns.
         if is_cancelled(chat_id):
             raise AutoScrapeError("🛑 /cancel দিয়ে বন্ধ করা হয়েছে।")
+        _auto_api_note(label)
         now_t = time.time()
         if _auto_uid is not None:
             _prev = _USER_LAST_STATUS.get(_auto_uid, {})
@@ -32073,16 +32218,24 @@ async def handle_auto_command(msg: dict):
         if not status_msg_id:
             return
         # Throttle edits to avoid Telegram rate limits on fast steps.
-        if now_t - _last_edit_at["t"] < 0.6 and i != total:
+        if now_t - _last_edit_at["t"] < 1.5 and i != total:
+            return
+        # Never await Telegram inside the click/explanation loop: a slow
+        # CF proxy made every progress edit stall the scrape (worst case
+        # ~70s of retries per edit). Fire-and-forget, drop while one edit
+        # is still in flight -- the next tick renders fresher state.
+        if _edit_task["t"] is not None and not _edit_task["t"].done():
             return
         _last_edit_at["t"] = now_t
         pct = max(0, min(100, round((i / total) * 100))) if total else 0
         current_line = f"{run_tag}ধাপ {i}/{total}: \"{html_lib.escape(display_label)}\" (চলছে...)"
         text = _render_status(current_line, pct)
-        try:
-            await edit_msg(chat_id, status_msg_id, text, parse_mode="HTML")
-        except Exception:
-            pass
+        async def _do_edit(_text=text):
+            try:
+                await asyncio.wait_for(edit_msg(chat_id, status_msg_id, _text, parse_mode="HTML"), timeout=30)
+            except Exception:
+                pass
+        _edit_task["t"] = asyncio.create_task(_do_edit())
 
     # Recompute per-run topic labels (last click-label of each run, for
     # the filename/caption) by re-splitting the same way the backend did.
@@ -32122,16 +32275,19 @@ async def handle_auto_command(msg: dict):
             if _last_seen_label["v"] is not None:
                 _completed_steps.append(f"✅ {_last_seen_label['v']}")
                 _last_seen_label["v"] = None
+            _auto_api_note(f"{run_tag}{text}")
             current_line = f"{run_tag}{text}"
             rendered = _render_status(current_line, 100)
-            try:
-                await edit_msg(chat_id, status_msg_id, rendered, parse_mode="HTML")
-            except Exception:
-                pass
+            async def _do_final_edit(_text=rendered):
+                try:
+                    await asyncio.wait_for(edit_msg(chat_id, status_msg_id, _text, parse_mode="HTML"), timeout=30)
+                except Exception:
+                    pass
+            asyncio.create_task(_do_final_edit())
 
         await _final_stage_update("📄 HTML থেকে MCQ বের করা হচ্ছে...")
         try:
-            parsed = await asyncio.to_thread(parse_mhtml_to_mcqs, html_bytes, "auto-scrape.html")
+            parsed = await asyncio.wait_for(asyncio.to_thread(parse_mhtml_to_mcqs, html_bytes, "auto-scrape.html"), timeout=240)
             results = parsed["results"]
             skipped = parsed.get("skipped") or []
             total_seen = parsed.get("total_cards_seen")
@@ -32143,7 +32299,7 @@ async def handle_auto_command(msg: dict):
             # lazy-rendered section timing out differently, etc). Whichever
             # pass recovered MORE MCQs is kept -- this guarantees a transient
             # hiccup on the first parse can never silently drop a question.
-            recheck = await asyncio.to_thread(parse_mhtml_to_mcqs, html_bytes, "auto-scrape.html")
+            recheck = await asyncio.wait_for(asyncio.to_thread(parse_mhtml_to_mcqs, html_bytes, "auto-scrape.html"), timeout=240)
             recheck_results = recheck["results"]
             context_only = parsed.get("context_only_count", 0)
             if len(recheck_results) != len(results):
@@ -32209,21 +32365,39 @@ async def handle_auto_command(msg: dict):
         safe_title = re.sub(r"[^\w\u0980-\u09FF\-]+", "_", topic)[:50] or f"ATLAS_AutoScrape_{run_no}"
 
         await _final_stage_update(f"📤 CSV পাঠানো হচ্ছে... ({len(results)}টা MCQ)")
+        _csv_saved = False
         try:
             from csv_store import save_auto_csv
-            await save_auto_csv(f"ATLAS_{safe_title}.csv", topic, len(results), csv_bytes)
+            await asyncio.wait_for(save_auto_csv(f"ATLAS_{safe_title}.csv", topic, len(results), csv_bytes), timeout=90)
+            _csv_saved = True
+            _cur = _AUTO_API_STATE.get("current")
+            if _cur and _cur.get("status") in ("running", "cancelling"):
+                _cur["csv_saved"] = _cur.get("csv_saved", 0) + 1
+                _cur["last_csv"] = f"ATLAS_{safe_title}.csv"
+                _cur["updated_at"] = time.time()
         except Exception as e:
             logger.warning(f"[/auto] csv mirror save failed (Telegram send continues): {e}")
-        await send_document(chat_id, csv_bytes, f"ATLAS_{safe_title}.csv",
-            caption=f"📚 {topic}\n📝 মোট MCQ: {len(results)}\n⏱️ সময় লেগেছে: {_fmt_secs(time.time() - _start_time)}\n🕐 শুরু: {_fmt_clock(_start_time)} → 🏁 শেষ: {_fmt_clock(time.time())}\n🚀 ATLAS APP (HTML-parse, no AI-vision)"
-                    + (f"\n({run_no}/{run_total})" if run_total > 1 else ""),
-            mime_type="text/csv")
-        sent_any["v"] = True
+            _auto_api_note(f"csv mirror save failed run {run_no}", error=f"csv mirror: {e}"[:300])
+        try:
+            await asyncio.wait_for(send_document(chat_id, csv_bytes, f"ATLAS_{safe_title}.csv",
+                caption=f"📚 {topic}\n📝 মোট MCQ: {len(results)}\n⏱️ সময় লেগেছে: {_fmt_secs(time.time() - _start_time)}\n🕐 শুরু: {_fmt_clock(_start_time)} → 🏁 শেষ: {_fmt_clock(time.time())}\n🚀 ATLAS APP (HTML-parse, no AI-vision)"
+                        + (f"\n({run_no}/{run_total})" if run_total > 1 else ""),
+                mime_type="text/csv"), timeout=240)
+            sent_any["v"] = True
+        except Exception as e:
+            # CSV already in D1 mirror (list API) even if Telegram hangs.
+            logger.warning(f"[/auto] CSV document send failed/timed out run {run_no}: {e}")
+            if _csv_saved:
+                sent_any["v"] = True
 
     async def _on_run_error(err_text, run_no, run_total):
         # One run failed but the sequence continues -- tell the user
         # which run, without stopping the rest.
-        await send_msg(chat_id, f"❌ {err_text}\n⏭️ বাকি run চলতে থাকবে...")
+        _auto_api_note(f"run {run_no}/{run_total} error", error=str(err_text)[:500])
+        try:
+            await asyncio.wait_for(send_msg(chat_id, f"❌ {err_text}\n⏭️ বাকি run চলতে থাকবে..."), timeout=30)
+        except Exception:
+            pass
 
     from atlas_autoscrape import run_auto_click_sequence
     run_count_for_timeout = sum(1 for l in lines if l.strip() in ("---", "***")) + 1
@@ -32235,7 +32409,7 @@ async def handle_auto_command(msg: dict):
     try:
         try:
             html_results = await asyncio.wait_for(
-                run_auto_click_sequence(lines, progress_cb=_progress, on_run_complete=_on_run_complete, on_run_error=_on_run_error),
+                run_auto_click_sequence(lines, progress_cb=_progress, on_run_complete=_on_run_complete, on_run_error=_on_run_error, cancel_cb=lambda: is_cancelled(chat_id)),
                 timeout=overall_timeout_s,
             )
         except asyncio.TimeoutError:

@@ -85,6 +85,8 @@ async def _safe_progress(progress_cb, *args):
         return
     try:
         await asyncio.wait_for(progress_cb(*args), timeout=15)
+    except AutoScrapeError:
+        raise  # /cancel signal must never be swallowed here
     except Exception:
         pass
 
@@ -592,13 +594,9 @@ async def _expand_all_ai_explanations(page, per_click_wait_ms: int = 300, max_wa
     _deadline = _time.monotonic() + 150  # hard cap for the whole step
 
     async def _report(done, total, text):
-        if progress_cb:
-            try:
-                await progress_cb(done, total, f"[run {run_no}/{run_total}] {text}")
-            except AutoScrapeError:
-                raise
-            except Exception:
-                pass
+        # Bounded: progress (Telegram edit) can never stall explanation
+        # expansion; cancel still propagates via _safe_progress.
+        await _safe_progress(progress_cb, done, total, f"[run {run_no}/{run_total}] {text}")
 
     try:
         info = await asyncio.wait_for(page.evaluate(
@@ -632,6 +630,8 @@ async def _expand_all_ai_explanations(page, per_click_wait_ms: int = 300, max_wa
         # Plain ব্যাখ্যা lazy-loads on click -- bounded poll so CSV
         # capture does not race ahead of the content (max ~15s).
         for _ in range(15):
+            if _time.monotonic() > _deadline:
+                break
             await page.wait_for_timeout(1000)
             try:
                 filled = await asyncio.wait_for(page.evaluate(
@@ -748,11 +748,7 @@ async def _click_eye_icon_reveal(page, progress_cb=None, run_no: int = 1, run_to
         await btn.click(timeout=5000)
         # ক্লিকের পর reveal হওয়া হিডেন সেকশনগুলো DOM-এ বসতে সামান্য সময় লাগে
         await page.wait_for_timeout(600)
-        if progress_cb:
-            try:
-                await progress_cb(0, 0, f"[run {run_no}/{run_total}] eye আইকন ক্লিক করে উত্তর/ব্যাখ্যা reveal করা হলো")
-            except Exception:
-                pass
+        await _safe_progress(progress_cb, 0, 0, f"[run {run_no}/{run_total}] eye আইকন ক্লিক করে উত্তর/ব্যাখ্যা reveal করা হলো")
         logger.info("[/auto] eye_icon_review button clicked -- answers/explanations revealed")
     except Exception as e:
         logger.warning(f"[/auto] eye_icon_review click failed (non-fatal, continuing): {e}")
@@ -861,13 +857,9 @@ async def _wait_for_mcq_count_stable(page, progress_cb=None, run_no=1, run_total
 
         if progress_cb:
             target_str = f"/{expected_total}" if expected_total else ""
-            try:
-                await progress_cb(
-                    count, expected_total or max(count, 1),
-                    f"[run {run_no}/{run_total}] MCQ লোড হচ্ছে... {count}{target_str} টা পাওয়া গেছে",
-                )
-            except Exception:
-                pass
+            await _safe_progress(progress_cb,
+                count, expected_total or max(count, 1),
+                f"[run {run_no}/{run_total}] MCQ লোড হচ্ছে... {count}{target_str} টা পাওয়া গেছে")
 
         if end_marker in body_text:
             logger.info(f"[/auto] MCQ list end marker found after {elapsed}ms, count={count}")
@@ -907,15 +899,10 @@ async def _wait_for_mcq_count_stable(page, progress_cb=None, run_no=1, run_total
         # stale-polls cutoff -- likely still actively loading. Flag this
         # clearly rather than silently returning what we have.
         logger.warning(f"[/auto] MCQ wait hit max_wait_ms={max_wait_ms} without end marker, count={last_count}")
-        if progress_cb:
-            try:
-                await progress_cb(
-                    last_count, expected_total or last_count,
-                    f"[run {run_no}/{run_total}] ⚠️ {max_wait_ms // 1000}s পার হয়ে গেছে, এখনো \"আর কোনো প্রশ্ন নেই\" পাওয়া যায়নি "
-                    f"({last_count}টা পর্যন্ত পাওয়া গেছে) -- কিছু MCQ miss হতে পারে",
-                )
-            except Exception:
-                pass
+        await _safe_progress(progress_cb,
+            last_count, expected_total or last_count,
+            f"[run {run_no}/{run_total}] ⚠️ {max_wait_ms // 1000}s পার হয়ে গেছে, এখনো \"আর কোনো প্রশ্ন নেই\" পাওয়া যায়নি "
+            f"({last_count}টা পর্যন্ত পাওয়া গেছে) -- কিছু MCQ miss হতে পারে")
 
     # One more full top-to-bottom incremental pass before capture. The
     # wait loop above can finish (end marker found, count stable) even
@@ -2074,6 +2061,7 @@ async def run_auto_click_sequence(
     progress_cb=None,
     on_run_complete=None,
     on_run_error=None,
+    cancel_cb=None,
 ) -> list:
     """
     Launches a browser, restores session. `labels` may contain one or more
@@ -2127,7 +2115,8 @@ async def run_auto_click_sequence(
 
     async with async_playwright() as pw:
         try:
-            browser = await pw.chromium.launch(headless=True, args=_launch_args)
+            browser = await asyncio.wait_for(
+                pw.chromium.launch(headless=True, args=_launch_args), timeout=90)
         except Exception as e:
             import os
             sys_chromium = os.environ.get("CHROMIUM_PATH")
@@ -2137,13 +2126,14 @@ async def run_auto_click_sequence(
             )
             if not sys_chromium:
                 raise
-            browser = await pw.chromium.launch(
+            browser = await asyncio.wait_for(pw.chromium.launch(
                 headless=True, executable_path=sys_chromium, args=_launch_args
-            )
+            ), timeout=90)
         try:
-            context = await browser.new_context(viewport={"width": 1280, "height": 900})
-            await context.add_cookies(cookies)
-            page = await context.new_page()
+            context = await asyncio.wait_for(
+                browser.new_context(viewport={"width": 1280, "height": 900}), timeout=60)
+            await asyncio.wait_for(context.add_cookies(cookies), timeout=30)
+            page = await asyncio.wait_for(context.new_page(), timeout=60)
 
             html_results = []
             run_failures = []
@@ -2171,7 +2161,7 @@ async def run_auto_click_sequence(
                 # matches the reliability of a standalone /auto run.
                 try:
                     if page.is_closed():
-                        page = await context.new_page()
+                        page = await asyncio.wait_for(context.new_page(), timeout=60)
                     try:
                         await page.goto(CHORCHA_BASE_URL, wait_until="domcontentloaded", timeout=20000)
                     except Exception:
@@ -2182,7 +2172,7 @@ async def run_auto_click_sequence(
                     run_failures.append((run_no, f"রান {run_no}/{run_total} শুরু ব্যর্থ: {e}"))
                     if on_run_error:
                         try:
-                            await on_run_error(f"রান {run_no}/{run_total} শুরু ব্যর্থ: {e}", run_no, run_total)
+                            await asyncio.wait_for(on_run_error(f"রান {run_no}/{run_total} শুরু ব্যর্থ: {e}", run_no, run_total), timeout=60)
                         except Exception:
                             pass
                     prev_run_lines = run_lines
@@ -2192,11 +2182,27 @@ async def run_auto_click_sequence(
                 # failing (button not found, timeout, ...) must NOT
                 # kill the remaining runs in a ---/*** sequence.
                 # Report that run's error and continue with the next.
-                async def _heartbeat(_rn=run_no, _t0=time.monotonic()):
+                _main_task = asyncio.current_task()
+                async def _heartbeat(_rn=run_no, _t0=time.monotonic(), _mt=_main_task):
+                    _tick = 0
                     while True:
-                        await asyncio.sleep(30)
-                        await _safe_progress(progress_cb, 0, 0,
-                            f"[run {_rn}/{run_total}] চলছে... {int(time.monotonic() - _t0)}s পার হয়েছে")
+                        await asyncio.sleep(10)
+                        _tick += 1
+                        # /cancel used to only surface at the next progress
+                        # call -- a step stuck in Playwright/Telegram never
+                        # reached one. Cancel the run task directly.
+                        if cancel_cb is not None:
+                            try:
+                                _cancelled = bool(cancel_cb())
+                            except Exception:
+                                _cancelled = False
+                            if _cancelled and _mt is not None and not _mt.done():
+                                logger.warning(f"[/auto] cancel flag seen by heartbeat run {_rn} -- cancelling run task")
+                                _mt.cancel()
+                                return
+                        if _tick % 3 == 0:
+                            await _safe_progress(progress_cb, 0, 0,
+                                f"[run {_rn}/{run_total}] চলছে... {int(time.monotonic() - _t0)}s পার হয়েছে")
                 _hb_task = asyncio.ensure_future(_heartbeat())
                 try:
                     html, processed_subs_this_run = await asyncio.wait_for(
@@ -2211,7 +2217,7 @@ async def run_auto_click_sequence(
                     run_failures.append((run_no, str(e)))
                     if on_run_error:
                         try:
-                            await on_run_error(str(e), run_no, run_total)
+                            await asyncio.wait_for(on_run_error(str(e), run_no, run_total), timeout=60)
                         except Exception:
                             pass
                     prev_run_lines = run_lines
@@ -2221,7 +2227,7 @@ async def run_auto_click_sequence(
                     run_failures.append((run_no, f"রান {run_no}/{run_total} ব্যর্থ: {e}"))
                     if on_run_error:
                         try:
-                            await on_run_error(f"রান {run_no}/{run_total} ব্যর্থ: {e}", run_no, run_total)
+                            await asyncio.wait_for(on_run_error(f"রান {run_no}/{run_total} ব্যর্থ: {e}", run_no, run_total), timeout=60)
                         except Exception:
                             pass
                     prev_run_lines = run_lines
@@ -2234,7 +2240,9 @@ async def run_auto_click_sequence(
 
                 if on_run_complete:
                     try:
-                        await on_run_complete(html, run_no, run_total)
+                        # Parse+CSV+Telegram for one run must not stall
+                        # every later run forever (was unbounded).
+                        await asyncio.wait_for(on_run_complete(html, run_no, run_total), timeout=900)
                     except AutoScrapeError as e:
                         if str(e).startswith("🛑"):
                             raise
