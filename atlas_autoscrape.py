@@ -105,21 +105,23 @@ async def _topicwise_state(page, target):
             const chipRe = /^.+\\s*\\([0-9০-৯]+\\)$/;
             const visible = el => { const r = el.getBoundingClientRect(); const st = getComputedStyle(el);
                 return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden'; };
-            let backPill = false, countTab = false;
+            let backPill = false, countTab = false, chevronBack = false;
             const chapterChips = [];
             for (const el of document.querySelectorAll('button, a, [role="button"], div, span, li')) {
                 if (!visible(el)) continue;
                 const t = norm(el.textContent);
                 if (!t || t.length > 80) continue;
                 if (t === wanted) backPill = true;
+                { const r = el.getBoundingClientRect();
+                  if (['<','\u2039','\u2190','\u00ab'].includes(t) && r.top < 500 && r.width <= 80) chevronBack = true; }
                 if (countRe.test(t)) countTab = true;
                 else if (chipRe.test(t) && !chapterChips.includes(t)) chapterChips.push(t);
             }
             const body = norm(document.body ? document.body.innerText : '');
             const questions = (body.match(/ব্যাখ্যা/g) || []).length;
-            return {backPill, countTab, chapterChips: chapterChips.slice(0, 20),
+            return {backPill, chevronBack, countTab, chapterChips: chapterChips.slice(0, 20),
                     questions, bodyLen: body.length,
-                    selected: backPill && !countTab && (chapterChips.length > 0 || questions > 0)};
+                    selected: (backPill || chevronBack) && !countTab && (chapterChips.length > 0 || questions > 0)};
         }""", target, timeout=10)
     except Exception:
         return {"backPill": False, "countTab": False, "chapterChips": [],
@@ -145,6 +147,65 @@ async def _subject_row_present(page):
         }""", timeout=10)
     except Exception:
         return False
+
+
+async def _topicwise_real_click(page, target):
+    """ICT-type pill sits off-screen right in a horizontal pill row.
+    Scroll the row (chevron + scrollLeft) until pill centre is in
+    viewport, then real mouse click at centre. Returns True if clicked."""
+    for _ in range(12):
+        pos = await _bounded_evaluate(page, """(target) => {
+            const norm = s => (s || '').normalize('NFC').replace(/\s+/g, ' ').trim();
+            const wanted = norm(target);
+            const esc = wanted.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const countRe = new RegExp('^' + esc + '\\s*\\([0-9\u09e6-\u09ef]+\\)$');
+            let best = null;
+            for (const el of document.querySelectorAll('button, a, [role="button"], div, span, li')) {
+                const t = norm(el.textContent);
+                if (!countRe.test(t) && t !== wanted) continue;
+                const r = el.getBoundingClientRect();
+                if (!r.width || !r.height) continue;
+                const area = r.width * r.height;
+                if (!best || area < best.area) best = {el, area};
+            }
+            if (!best) return null;
+            let node = best.el;
+            for (let i = 0; i < 5 && node; i++) {
+                if (node.tagName === 'BUTTON' || node.tagName === 'A' || node.getAttribute('role') === 'button') break;
+                node = node.parentElement;
+            }
+            const pill = node || best.el;
+            // scroll every horizontal scrollable ancestor so pill centres
+            let a = pill.parentElement;
+            while (a) {
+                if (a.scrollWidth > a.clientWidth + 4) {
+                    const pr = pill.getBoundingClientRect(), ar = a.getBoundingClientRect();
+                    a.scrollLeft += (pr.left + pr.width / 2) - (ar.left + ar.width / 2);
+                }
+                a = a.parentElement;
+            }
+            pill.scrollIntoView({block: 'center', inline: 'center'});
+            const r = pill.getBoundingClientRect();
+            return {x: r.left + r.width / 2, y: r.top + r.height / 2,
+                    inView: r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight};
+        }""", target, timeout=10)
+        if not pos:
+            return False
+        if pos.get("inView"):
+            await page.mouse.click(pos["x"], pos["y"])
+            return True
+        # click Scroll-right chevron if present, else loop re-scrolls
+        clicked = await _bounded_evaluate(page, """() => {
+            for (const el of document.querySelectorAll('button, [role="button"]')) {
+                const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.title || '')).toLowerCase();
+                const t = (el.textContent || '').trim();
+                const r = el.getBoundingClientRect();
+                if ((lbl.includes('scroll right') || t === '>' || t === '\u203a') && r.width && r.top < 500) { el.click(); return true; }
+            }
+            return false;
+        }""", timeout=10)
+        await page.wait_for_timeout(400 if clicked else 200)
+    return False
 
 
 async def _topicwise_recover_subject_row(page, target):
@@ -1487,28 +1548,39 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                     _pre_state = {"bodyLen": await _bounded_evaluate(page, "() => document.body.innerText.length", timeout=5)}
                 except Exception:
                     _pre_state = {}
-            try:
-                await _do_click()
-            except Exception as _ce:
-                raise AutoScrapeError(f"রান {run_no}/{run_total}, ধাপ {i}/{total}: \"{sub}\" click timeout/fail: {_ce}")
-            if not await _click_verified():
-                # Inner span may have swallowed the click -- retry on the
-                # clickable ancestor, then verify again before success.
-                logger.warning(f"[/auto] step {i}/{total} sub={sub!r}: click had no verified effect, retrying via clickable ancestor")
+            _real_clicked = False
+            if _is_topicwise:
                 try:
-                    await _do_click(js_ancestor=True)
-                except Exception as _ce:
-                    raise AutoScrapeError(f"রান {run_no}/{run_total}, ধাপ {i}/{total}: \"{sub}\" click timeout/fail: {_ce}")
-                if not await _click_verified():
-                    if _is_topicwise:
-                        _st = await _topicwise_state(page, sub)
-                        if _st.get("selected"):
-                            pass  # chapter/question present = success
-                        else:
-                            raise AutoScrapeError(f"রান {run_no}/{run_total}, ধাপ {i}/{total}: \"{sub}\" click-এর পর chapter/question আসেনি (verify fail)।")
-                    else:
-                        logger.warning(f"[/auto] step {i}/{total} sub={sub!r}: click effect unverified (same-page toggle?), continuing")
-            await page.wait_for_timeout(400)  # small gap between multi-selects
+                    _real_clicked = await _topicwise_real_click(page, sub)
+                except Exception as _re:
+                    logger.warning(f"[/auto] topicwise real click failed: {_re}")
+            if _real_clicked and await _click_verified():
+                pass
+            else:
+              if _real_clicked:
+                  logger.warning(f"[/auto] step {i}/{total} sub={sub!r}: real click unverified, falling back")
+              try:
+                await _do_click()
+              except Exception as _ce:
+                raise AutoScrapeError(f"রান {run_no}/{run_total}, ধাপ {i}/{total}: \"{sub}\" click timeout/fail: {_ce}")
+              if not await _click_verified():
+                  # Inner span may have swallowed the click -- retry on the
+                  # clickable ancestor, then verify again before success.
+                  logger.warning(f"[/auto] step {i}/{total} sub={sub!r}: click had no verified effect, retrying via clickable ancestor")
+                  try:
+                      await _do_click(js_ancestor=True)
+                  except Exception as _ce:
+                      raise AutoScrapeError(f"রান {run_no}/{run_total}, ধাপ {i}/{total}: \"{sub}\" click timeout/fail: {_ce}")
+                  if not await _click_verified():
+                      if _is_topicwise:
+                          _st = await _topicwise_state(page, sub)
+                          if _st.get("selected"):
+                              pass  # chapter/question present = success
+                          else:
+                              raise AutoScrapeError(f"রান {run_no}/{run_total}, ধাপ {i}/{total}: \"{sub}\" click-এর পর chapter/question আসেনি (verify fail)।")
+                      else:
+                          logger.warning(f"[/auto] step {i}/{total} sub={sub!r}: click effect unverified (same-page toggle?), continuing")
+              await page.wait_for_timeout(400)  # small gap between multi-selects
             processed_subs.append(sub)
 
             # Save this successful (from-page, label) -> target-url match
