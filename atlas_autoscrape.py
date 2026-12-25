@@ -105,7 +105,7 @@ async def _topicwise_state(page, target):
             const chipRe = /^.+\\s*\\([0-9০-৯]+\\)$/;
             const visible = el => { const r = el.getBoundingClientRect(); const st = getComputedStyle(el);
                 return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden'; };
-            let backPill = false, countTab = false, chevronBack = false;
+            let backPill = false, countTab = false, chevronBack = false, svgBack = false;
             const chapterChips = [];
             for (const el of document.querySelectorAll('button, a, [role="button"], div, span, li')) {
                 if (!visible(el)) continue;
@@ -113,15 +113,17 @@ async def _topicwise_state(page, target):
                 if (!t || t.length > 80) continue;
                 if (t === wanted) backPill = true;
                 { const r = el.getBoundingClientRect();
-                  if (['<','\u2039','\u2190','\u00ab'].includes(t) && r.top < 500 && r.width <= 80) chevronBack = true; }
+                  if (['<','\u2039','\u2190','\u00ab'].includes(t) && r.top < 500 && r.width <= 80) chevronBack = true;
+                  if ((el.tagName === 'BUTTON' || el.getAttribute('role') === 'button') && r.top < 500 && r.left < 400
+                      && r.width <= 80 && r.height <= 80 && t.length <= 2 && el.querySelector('svg')) svgBack = true; }
                 if (countRe.test(t)) countTab = true;
                 else if (chipRe.test(t) && !chapterChips.includes(t)) chapterChips.push(t);
             }
             const body = norm(document.body ? document.body.innerText : '');
             const questions = (body.match(/ব্যাখ্যা/g) || []).length;
-            return {backPill, chevronBack, countTab, chapterChips: chapterChips.slice(0, 20),
+            return {backPill, chevronBack, svgBack, countTab, chapterChips: chapterChips.slice(0, 20),
                     questions, bodyLen: body.length,
-                    selected: (backPill || chevronBack) && !countTab && (chapterChips.length > 0 || questions > 0)};
+                    selected: (backPill || chevronBack || svgBack) && !countTab && (chapterChips.length > 0 || questions > 0)};
         }""", target, timeout=10)
     except Exception:
         return {"backPill": False, "countTab": False, "chapterChips": [],
@@ -148,6 +150,80 @@ async def _subject_row_present(page):
     except Exception:
         return False
 
+
+
+async def _topicwise_pill_debug(page, target):
+    """Rect/scroll/viewport/elementFromPoint snapshot for /error debug."""
+    try:
+        return await _bounded_evaluate(page, """(target) => {
+            const norm = s => (s || '').normalize('NFC').replace(/\s+/g, ' ').trim();
+            const wanted = norm(target);
+            const esc = wanted.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const countRe = new RegExp('^' + esc + '\\s*\\([0-9\u09e6-\u09ef]+\\)$');
+            let best = null;
+            for (const el of document.querySelectorAll('button, a, [role="button"], div, span, li')) {
+                const t = norm(el.textContent);
+                if (!countRe.test(t) && t !== wanted) continue;
+                const r = el.getBoundingClientRect();
+                if (!r.width || !r.height) continue;
+                const area = r.width * r.height;
+                if (!best || area < best.area) best = {el, area, t};
+            }
+            if (!best) return {found: false, url: location.href};
+            const chain = []; let n = best.el;
+            for (let i = 0; i < 6 && n; i++) { chain.push(n.tagName + (n.getAttribute && n.getAttribute('role') ? ':' + n.getAttribute('role') : '')); n = n.parentElement; }
+            const r = best.el.getBoundingClientRect();
+            const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+            const hit = document.elementFromPoint(cx, cy);
+            const scrollers = []; let a = best.el.parentElement;
+            while (a) { if (a.scrollWidth > a.clientWidth + 4) scrollers.push({tag: a.tagName, scrollLeft: a.scrollLeft, scrollWidth: a.scrollWidth, clientWidth: a.clientWidth}); a = a.parentElement; }
+            return {found: true, text: best.t, tag: best.el.tagName, chain,
+                    rect: {left: r.left, top: r.top, right: r.right, bottom: r.bottom, w: r.width, h: r.height},
+                    viewport: {w: innerWidth, h: innerHeight}, scrollers,
+                    hit: hit ? hit.tagName + ':' + norm(hit.textContent).slice(0, 40) : null,
+                    hitIsPill: !!(hit && (hit === best.el || best.el.contains(hit) || hit.contains(best.el))),
+                    url: location.href};
+        }""", target, timeout=10)
+    except Exception as e:
+        return {"debugError": str(e)[:200]}
+
+async def _topicwise_pointer_click(page, target):
+    """Dispatch full pointer/mouse sequence on innermost matching element
+    (and its closest button ancestor) -- some React pills ignore plain
+    .click()/mouse at off-screen centre but respond to pointer events."""
+    try:
+        return await _bounded_evaluate(page, """(target) => {
+            const norm = s => (s || '').normalize('NFC').replace(/\s+/g, ' ').trim();
+            const wanted = norm(target);
+            const esc = wanted.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const countRe = new RegExp('^' + esc + '\\s*\\([0-9\u09e6-\u09ef]+\\)$');
+            let best = null;
+            for (const el of document.querySelectorAll('button, a, [role="button"], div, span, li')) {
+                const t = norm(el.textContent);
+                if (!countRe.test(t) && t !== wanted) continue;
+                const r = el.getBoundingClientRect();
+                if (!r.width || !r.height) continue;
+                const area = r.width * r.height;
+                if (!best || area < best.area) best = {el, area};
+            }
+            if (!best) return null;
+            const inner = best.el;
+            const btn = inner.closest('button,a,[role="button"]') || inner;
+            btn.scrollIntoView({block: 'center', inline: 'center'});
+            const r = btn.getBoundingClientRect();
+            const x = r.left + r.width / 2, y = r.top + r.height / 2;
+            for (const node of [inner, btn]) {
+                for (const type of ['pointerdown','mousedown','pointerup','mouseup','click']) {
+                    const Ev = type.startsWith('pointer') ? PointerEvent : MouseEvent;
+                    node.dispatchEvent(new Ev(type, {bubbles: true, cancelable: true, composed: true,
+                        clientX: x, clientY: y, button: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true}));
+                }
+            }
+            return {inner: inner.tagName, btn: btn.tagName, x, y};
+        }""", target, timeout=10)
+    except Exception as e:
+        logger.warning(f"[/auto] topicwise pointer click failed: {e}")
+        return None
 
 async def _topicwise_real_click(page, target):
     """ICT-type pill sits off-screen right in a horizontal pill row.
@@ -1533,7 +1609,9 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                         _st = await _topicwise_state(page, sub)
                         if _st.get("selected"):
                             return True
-                        if _pre_state.get("countTab") and not _st.get("countTab") and _st.get("backPill"):
+                        if _pre_state.get("countTab") and not _st.get("countTab") and (
+                                _st.get("backPill") or _st.get("chevronBack") or _st.get("svgBack")
+                                or _st.get("chapterChips") != _pre_state.get("chapterChips")):
                             return True
                     else:
                         try:
@@ -1550,6 +1628,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                     _pre_state = {}
             _real_clicked = False
             if _is_topicwise:
+                logger.warning(f"[/auto] topicwise debug BEFORE sub={sub!r} state={_pre_state} pill={await _topicwise_pill_debug(page, sub)}")
                 try:
                     _real_clicked = await _topicwise_real_click(page, sub)
                 except Exception as _re:
@@ -1573,10 +1652,16 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                       raise AutoScrapeError(f"রান {run_no}/{run_total}, ধাপ {i}/{total}: \"{sub}\" click timeout/fail: {_ce}")
                   if not await _click_verified():
                       if _is_topicwise:
-                          _st = await _topicwise_state(page, sub)
-                          if _st.get("selected"):
-                              pass  # chapter/question present = success
+                          _ptr = await _topicwise_pointer_click(page, sub)
+                          logger.warning(f"[/auto] topicwise pointer click sub={sub!r} result={_ptr}")
+                          if _ptr and await _click_verified():
+                              pass
                           else:
+                            _st = await _topicwise_state(page, sub)
+                            if _st.get("selected"):
+                              pass  # chapter/question present = success
+                            else:
+                              logger.error(f"[/auto] topicwise verify FAIL sub={sub!r} pre={_pre_state} post={_st} pill={await _topicwise_pill_debug(page, sub)}")
                               raise AutoScrapeError(f"রান {run_no}/{run_total}, ধাপ {i}/{total}: \"{sub}\" click-এর পর chapter/question আসেনি (verify fail)।")
                       else:
                           logger.warning(f"[/auto] step {i}/{total} sub={sub!r}: click effect unverified (same-page toggle?), continuing")
