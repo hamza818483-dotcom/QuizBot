@@ -166,231 +166,131 @@ class AutoScrapeError(Exception):
 async def _expand_all_ai_explanations(page, per_click_wait_ms: int = 300, max_wait_ms: int = 5000,
                                        concurrency: int = 25, progress_cb=None, run_no: int = 1, run_total: int = 1):
     """
-    দুই ধরনের ব্যাখ্যা button-ই DOM-এ collapsed/dropdown অবস্থায় থাকে --
-    "ব্যাখ্যা" (pre-rendered content, শুধু dropdown খুলতে হয়) এবং
-    "AI ব্যাখ্যা" (content lazily fetch হয়, click না করলে DOM-এই আসে না)।
-    দুইটাই খোলা এবং populate হওয়া নিশ্চিত না করলে extraction-এ miss হয়ে
-    যায়।
+    ব্যাখ্যা expand -- JS-driven (2026-12-25 stall fix).
 
-    Speed + accuracy balance:
-    - Plain "ব্যাখ্যা" (content already in DOM): batch-expanded instantly,
-      single pass, no wait.
-    - "AI ব্যাখ্যা" (lazy-fetch): clicked in concurrent batches of
-      `concurrency` instead of sequential (~15x faster for large banks).
-      Poll tick shortened to 500ms for quicker detection of populated
-      content (less time wasted per button once it's actually ready).
-    - Final verification sweep: after the batch pass, every AI button is
-      re-checked once more; anything still empty gets one more click +
-      wait. This guarantees no explanation is silently left blank just
-      because it was slow during its batch window.
+    Old version fired up to 40 concurrent Playwright locator clicks
+    (inner_text/get_attribute/click per button, each with Playwright
+    actionability + auto-scroll). On a weak host (Render free) those
+    concurrent clicks fight over the viewport and queue behind each
+    other -- progress froze at 40/100 for minutes with no error.
+    Now: ONE page.evaluate classifies + clicks plain ব্যাখ্যা, AI
+    ব্যাখ্যা are clicked in JS batches and polled in JS, progress
+    heartbeat every batch, and a hard overall cap guarantees this
+    step can never stall the run -- whatever populated by then is
+    captured and the CSV still goes out.
     """
-    try:
-        all_buttons = page.locator("button:has-text('ব্যাখ্যা')")
-        count = await all_buttons.count()
-    except Exception:
-        return
-    if count == 0:
-        return
+    import time as _time
+    _deadline = _time.monotonic() + 240  # hard cap for the whole step
 
-    if progress_cb:
-        try:
-            await progress_cb(
-                0, count,
-                f"[run {run_no}/{run_total}] {count}টা ব্যাখ্যা বাটন পাওয়া গেছে, খোলা শুরু হচ্ছে...",
-            )
-        except Exception:
-            pass
-
-    # ---- Pass 1: classify + instantly batch-expand plain "ব্যাখ্যা" ----
-    # (those whose content is already in DOM, just needs a click/attr flip)
-    # Classification signal priority:
-    #   1. Text label ("AI ব্যাখ্যা" vs plain "ব্যাখ্যা") -- MOST reliable.
-    #      Both button variants render a leading icon, so icon-presence
-    #      cannot distinguish them (was misclassifying "AI ব্যাখ্যা" as
-    #      plain, causing lazy-fetch content to be silently skipped).
-    #   2. Background color (solid dark green vs lighter/outlined) as
-    #      fallback only if label text is unavailable/empty.
-    async def _classify_and_expand(i):
-        try:
-            btn = all_buttons.nth(i)
-            label = ""
-            try:
-                label = (await btn.inner_text()) or ""
-            except Exception:
-                pass
-
-            if label:
-                is_ai = "AI" in label
-            else:
-                is_ai = None
-                try:
-                    bg = await btn.evaluate("el => getComputedStyle(el).backgroundColor")
-                    nums = re.findall(r"[\d.]+", bg or "")
-                    if len(nums) >= 3:
-                        r, g, b = float(nums[0]), float(nums[1]), float(nums[2])
-                        is_ai = g > r + 15 and g > b + 15 and g < 130
-                except Exception:
-                    pass
-                if is_ai is None:
-                    is_ai = False  # last resort default: treat as plain
-
-            if is_ai:
-                return i
-            expanded = await btn.get_attribute("aria-expanded")
-            if expanded != "true":
-                await btn.click(timeout=5000)
-        except Exception:
-            pass
-        return None
-
-    ai_indices = []
-    classify_concurrency = max(concurrency, 40)
-    done_classify = 0
-    for batch_start in range(0, count, classify_concurrency):
-        batch = list(range(batch_start, min(batch_start + classify_concurrency, count)))
-        results = await asyncio.gather(*[_classify_and_expand(i) for i in batch])
-        ai_indices.extend([r for r in results if r is not None])
-        done_classify += len(batch)
+    async def _report(done, total, text):
         if progress_cb:
             try:
-                await progress_cb(
-                    done_classify, count,
-                    f"[run {run_no}/{run_total}] ব্যাখ্যা বাটন যাচাই হচ্ছে... {done_classify}/{count}টা বাটন (প্রতি MCQ-তে ১-২টা বাটন থাকতে পারে)",
-                )
+                await progress_cb(done, total, f"[run {run_no}/{run_total}] {text}")
+            except AutoScrapeError:
+                raise
             except Exception:
                 pass
 
-    # ---- Pass 2: concurrent batches for "AI ব্যাখ্যা" (lazy-fetch) ----
-    async def _click_and_wait(idx):
-        try:
-            btn = all_buttons.nth(idx)
-            expanded = await btn.get_attribute("aria-expanded")
-            if expanded != "true":
-                await btn.click(timeout=5000)
-            elapsed = 0
-            while elapsed < max_wait_ms:
-                await page.wait_for_timeout(per_click_wait_ms)
-                elapsed += per_click_wait_ms
-                try:
-                    handle = await btn.element_handle()
-                    has_text = await page.evaluate(
-                        """(el) => {
-                            // The button's real wrapper on chorcha.net is
-                            // <section class="...">, which holds ONLY the
-                            // button until content is lazily fetched after
-                            // click -- so checking the section's own text
-                            // length (button label excluded) is the exact
-                            // signal for "populated". closest('div') was
-                            // unreliable: it could match an unrelated
-                            // ancestor div and miss/false-positive.
-                            let section = el.closest('section');
-                            if (!section) return false;
-                            let text = section.innerText || '';
-                            // subtract the button's own label so we don't
-                            // count "AI ব্যাখ্যা" itself as content
-                            let btnText = el.innerText || '';
-                            return (text.length - btnText.length) > 15;
-                        }""",
-                        handle,
-                    )
-                except Exception:
-                    has_text = False
-                if has_text:
-                    return True
-                if elapsed == per_click_wait_ms * 2:
-                    try:
-                        still = await btn.get_attribute("aria-expanded")
-                        if still != "true":
-                            await btn.click(timeout=5000)
-                    except Exception:
-                        pass
-            return False
-        except Exception:
-            return False
+    try:
+        info = await asyncio.wait_for(page.evaluate(
+            """() => {
+                const btns = Array.from(document.querySelectorAll('button'))
+                    .filter(b => (b.innerText || '').includes('ব্যাখ্যা'));
+                let plain = 0; const ai = [];
+                btns.forEach((b, i) => {
+                    if ((b.innerText || '').includes('AI')) { ai.push(i); }
+                    else {
+                        if (b.getAttribute('aria-expanded') !== 'true') {
+                            try { b.click(); } catch (e) {}
+                        }
+                        plain++;
+                    }
+                });
+                return {total: btns.length, plain: plain, ai: ai};
+            }"""), timeout=30)
+    except AutoScrapeError:
+        raise
+    except Exception as e:
+        logger.warning(f"[/auto] ব্যাখ্যা classify/expand failed (continuing): {e}")
+        return
+    total = info.get("total", 0)
+    ai_indices = info.get("ai", [])
+    if total == 0:
+        return
+    await _report(total - len(ai_indices), total,
+                  f"ব্যাখ্যা বাটন যাচাই হচ্ছে... {total - len(ai_indices)}/{total}টা বাটন")
+    if not ai_indices:
+        return
 
-    async def _click_and_wait_long(idx):
-        """Same populated-check as _click_and_wait but with a much longer
-        wait budget (15s) and a fresh click -- for the rare AI ব্যাখ্যা
-        whose backend response (Groq/Gemini call on chorcha.net's side) is
-        genuinely slower than the standard max_wait_ms."""
-        try:
-            btn = all_buttons.nth(idx)
-            try:
-                await btn.click(timeout=5000)
-            except Exception:
-                pass
-            long_wait_ms, long_max_ms = 500, 15000
-            elapsed = 0
-            while elapsed < long_max_ms:
-                await page.wait_for_timeout(long_wait_ms)
-                elapsed += long_wait_ms
-                try:
-                    handle = await btn.element_handle()
-                    has_text = await page.evaluate(
-                        """(el) => {
-                            let section = el.closest('section');
-                            if (!section) return false;
-                            let text = section.innerText || '';
-                            let btnText = el.innerText || '';
-                            return (text.length - btnText.length) > 15;
-                        }""",
-                        handle,
-                    )
-                except Exception:
-                    has_text = False
-                if has_text:
-                    return True
-            return False
-        except Exception:
-            return False
+    async def _click_batch(indices):
+        await asyncio.wait_for(page.evaluate(
+            """(indices) => {
+                const btns = Array.from(document.querySelectorAll('button'))
+                    .filter(b => (b.innerText || '').includes('ব্যাখ্যা'));
+                for (const i of indices) {
+                    const b = btns[i];
+                    if (b && b.getAttribute('aria-expanded') !== 'true') {
+                        try { b.click(); } catch (e) {}
+                    }
+                }
+            }""", indices), timeout=30)
 
-    unresolved = []
-    total_ai = len(ai_indices)
+    async def _populated(indices):
+        return await asyncio.wait_for(page.evaluate(
+            """(indices) => {
+                const btns = Array.from(document.querySelectorAll('button'))
+                    .filter(b => (b.innerText || '').includes('ব্যাখ্যা'));
+                const done = [];
+                for (const i of indices) {
+                    const b = btns[i];
+                    if (!b) { done.push(i); continue; }
+                    const section = b.closest('section');
+                    if (!section) continue;
+                    const text = section.innerText || '';
+                    if (text.length - (b.innerText || '').length > 15) done.push(i);
+                }
+                return done;
+            }""", indices), timeout=30)
+
+    pending = list(ai_indices)
     done_ai = 0
-    for batch_start in range(0, len(ai_indices), concurrency):
-        batch = ai_indices[batch_start:batch_start + concurrency]
-        results = await asyncio.gather(*[_click_and_wait(idx) for idx in batch])
-        for idx, ok in zip(batch, results):
-            if not ok:
-                unresolved.append(idx)
-        done_ai += len(batch)
-        if progress_cb and total_ai:
+    # Two passes: normal batches, then one retry pass for stragglers.
+    for attempt in range(2):
+        if not pending or _time.monotonic() > _deadline:
+            break
+        still = []
+        for batch_start in range(0, len(pending), concurrency):
+            if _time.monotonic() > _deadline:
+                still.extend(pending[batch_start:])
+                break
+            batch = pending[batch_start:batch_start + concurrency]
             try:
-                await progress_cb(
-                    done_ai, total_ai,
-                    f"[run {run_no}/{run_total}] AI ব্যাখ্যা খোলা হচ্ছে... {done_ai}/{total_ai}",
-                )
-            except Exception:
-                pass
-
-    # ---- Final verification sweep: give unresolved buttons one more,
-    # focused (lower concurrency, same wait) chance so nothing is
-    # silently left blank because it was slow during its batch window.
-    if unresolved:
-        logger.warning(f"[/auto] {len(unresolved)}/{len(ai_indices)} AI ব্যাখ্যা needed a retry sweep")
-        still_bad = []
-        retry_concurrency = max(3, concurrency // 3)
-        for batch_start in range(0, len(unresolved), retry_concurrency):
-            batch = unresolved[batch_start:batch_start + retry_concurrency]
-            results = await asyncio.gather(*[_click_and_wait(idx) for idx in batch])
-            for idx, ok in zip(batch, results):
-                if not ok:
-                    still_bad.append(idx)
-        if still_bad:
-            logger.warning(f"[/auto] {len(still_bad)} AI ব্যাখ্যা still unpopulated after retry sweep: indices {still_bad}")
-            # Final chance: some buttons are just slower than the standard
-            # max_wait_ms budget (e.g. cold Groq/Gemini API call on
-            # chorcha.net's backend) -- give these specific ones one more
-            # attempt with a much longer wait before giving up for good.
-            still_bad_2 = []
-            for idx in still_bad:
-                ok = await _click_and_wait_long(idx)
-                if not ok:
-                    still_bad_2.append(idx)
-            if still_bad_2:
-                logger.warning(f"[/auto] {len(still_bad_2)} AI ব্যাখ্যা STILL unpopulated after long-wait final attempt: indices {still_bad_2}")
-            else:
-                logger.info(f"[/auto] long-wait final attempt resolved all remaining AI ব্যাখ্যা")
+                await _click_batch(batch)
+            except Exception as e:
+                logger.warning(f"[/auto] AI ব্যাখ্যা batch click failed: {e}")
+            # Poll this batch with heartbeat, bounded per batch.
+            batch_deadline = min(_deadline, _time.monotonic() + (max_wait_ms / 1000) + 5)
+            remaining = list(batch)
+            while remaining and _time.monotonic() < batch_deadline:
+                await page.wait_for_timeout(1000)
+                try:
+                    got = await _populated(remaining)
+                except Exception:
+                    got = []
+                if got:
+                    remaining = [i for i in remaining if i not in set(got)]
+                    done_ai += len(got)
+                await _report(done_ai, len(ai_indices),
+                              f"AI ব্যাখ্যা খোলা হচ্ছে... {done_ai}/{len(ai_indices)}")
+            still.extend(remaining)
+        pending = still
+        if pending:
+            logger.warning(f"[/auto] {len(pending)} AI ব্যাখ্যা unpopulated after pass {attempt + 1}")
+    if pending:
+        logger.warning(f"[/auto] {len(pending)} AI ব্যাখ্যা still unpopulated -- "
+                       f"continuing to capture/CSV anyway (no stall)")
+    await _report(len(ai_indices) - len(pending), len(ai_indices),
+                  f"AI ব্যাখ্যা খোলা শেষ: {len(ai_indices) - len(pending)}/{len(ai_indices)}")
 
 
 async def _click_eye_icon_reveal(page, progress_cb=None, run_no: int = 1, run_total: int = 1):
@@ -774,6 +674,35 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                             f"ধাপ {i}/{total}: link \"{_url_part}\"-এ যাওয়া যায়নি।"
                         )
 
+            # Saved link-map FIRST (2026-12-25 JU D fix): a label the
+            # owner taught via লেখা=link must go straight to that URL.
+            # It used to be a last resort after DOM matching, so a
+            # partial/fuzzy match on the homepage could click a wrong
+            # element first and strand the run on the wrong page
+            # (next step then "not found" though it exists).
+            try:
+                from core import auto_link_map_get as _alm_get
+            except Exception:
+                try:
+                    from auto_storage import auto_link_map_get as _alm_get
+                except Exception:
+                    _alm_get = None
+            _saved_url_early = None
+            if _alm_get is not None:
+                try:
+                    _saved_url_early = await _alm_get(sub, context=current_subject or "")
+                except Exception:
+                    _saved_url_early = None
+            if _saved_url_early:
+                try:
+                    await page.goto(_saved_url_early, wait_until="domcontentloaded", timeout=20000)
+                    await page.wait_for_timeout(1500)
+                    processed_subs.append(sub)
+                    logger.info(f"[/auto] step {i}/{total} sub={sub!r}: matched via saved link-map (early) -> {_saved_url_early}")
+                    continue
+                except Exception as e:
+                    logger.warning(f"[/auto] early saved link-map goto failed for {sub!r}, falling back to matching: {e}")
+
             # Permanent from-page+label -> target-URL cache, populated
             # automatically after any successful match (see below). Check
             # this BEFORE any DOM matching -- if a previous run (even
@@ -835,6 +764,14 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                 while poll_elapsed_ms < poll_max_ms:
                     await page.wait_for_timeout(poll_step_ms)
                     poll_elapsed_ms += poll_step_ms
+                    try:
+                        # Lazy-loaded card lists only render rows near
+                        # the viewport -- walk down while polling so a
+                        # below-the-fold card actually enters the DOM.
+                        await page.evaluate(
+                            "() => window.scrollBy(0, Math.max(300, window.innerHeight * 0.8))")
+                    except Exception:
+                        pass
                     try:
                         await page.wait_for_load_state("networkidle", timeout=3000)
                     except Exception:
@@ -1297,7 +1234,14 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
         logger.info(f"[/auto] card count before AI ব্যাখ্যা expansion: {pre_expand_count}")
     except Exception:
         pre_expand_count = None
-    await _expand_all_ai_explanations(page, progress_cb=progress_cb, run_no=run_no, run_total=run_total)
+    try:
+        await asyncio.wait_for(
+            _expand_all_ai_explanations(page, progress_cb=progress_cb, run_no=run_no, run_total=run_total),
+            timeout=300)
+    except AutoScrapeError:
+        raise
+    except Exception as e:
+        logger.warning(f"[/auto] ব্যাখ্যা expansion timed out/failed ({e}) -- capturing page as-is for CSV")
     try:
         post_expand_count = await page.locator(_diag_card_selector).count()
         logger.info(f"[/auto] card count after AI ব্যাখ্যা expansion: {post_expand_count} (was {pre_expand_count})")
@@ -1513,6 +1457,7 @@ async def run_auto_click_sequence(
     labels: list,
     progress_cb=None,
     on_run_complete=None,
+    on_run_error=None,
 ) -> list:
     """
     Launches a browser, restores session. `labels` may contain one or more
@@ -1585,6 +1530,7 @@ async def run_auto_click_sequence(
             page = await context.new_page()
 
             html_results = []
+            run_failures = []
             run_total = len(runs)
             prev_run_lines = None  # the previous run's raw `lines` list, for prefix comparison
             prev_processed_subs = []  # processed_subs history at the end of the previous run
@@ -1613,10 +1559,38 @@ async def run_auto_click_sequence(
                     await page.goto(CHORCHA_BASE_URL, wait_until="domcontentloaded", timeout=20000)
                 await page.wait_for_timeout(SETTLE_WAIT_MS)
 
-                html, processed_subs_this_run = await _run_single_sequence(
-                    page, run_lines, progress_cb, run_no, run_total,
-                    skip_from_line=0, seed_processed_subs=[],
-                )
+                # Per-run isolation (2026-12-25 JU D fix): one run
+                # failing (button not found, timeout, ...) must NOT
+                # kill the remaining runs in a ---/*** sequence.
+                # Report that run's error and continue with the next.
+                try:
+                    html, processed_subs_this_run = await asyncio.wait_for(
+                        _run_single_sequence(
+                            page, run_lines, progress_cb, run_no, run_total,
+                            skip_from_line=0, seed_processed_subs=[],
+                        ), timeout=1500)
+                except AutoScrapeError as e:
+                    if str(e).startswith("🛑"):
+                        raise  # /cancel stops everything
+                    logger.error(f"[/auto] run {run_no}/{run_total} failed, continuing with next run: {e}")
+                    run_failures.append((run_no, str(e)))
+                    if on_run_error:
+                        try:
+                            await on_run_error(str(e), run_no, run_total)
+                        except Exception:
+                            pass
+                    prev_run_lines = run_lines
+                    continue
+                except Exception as e:
+                    logger.error(f"[/auto] run {run_no}/{run_total} failed ({type(e).__name__}: {e}), continuing with next run")
+                    run_failures.append((run_no, f"রান {run_no}/{run_total} ব্যর্থ: {e}"))
+                    if on_run_error:
+                        try:
+                            await on_run_error(f"রান {run_no}/{run_total} ব্যর্থ: {e}", run_no, run_total)
+                        except Exception:
+                            pass
+                    prev_run_lines = run_lines
+                    continue
                 html_results.append(html)
                 prev_run_lines = run_lines
                 prev_processed_subs = processed_subs_this_run
@@ -1624,9 +1598,17 @@ async def run_auto_click_sequence(
                 if on_run_complete:
                     try:
                         await on_run_complete(html, run_no, run_total)
+                    except AutoScrapeError as e:
+                        if str(e).startswith("🛑"):
+                            raise
+                        logger.warning(f"[/auto] on_run_complete callback failed for run {run_no}: {e}")
                     except Exception as e:
                         logger.warning(f"[/auto] on_run_complete callback failed for run {run_no}: {e}")
 
+            if run_failures and not html_results:
+                raise AutoScrapeError(
+                    "সব run ব্যর্থ হয়েছে:\n" +
+                    "\n".join(f"• রান {n}: {m}" for n, m in run_failures))
             return html_results
         finally:
             await browser.close()

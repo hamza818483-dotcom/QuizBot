@@ -32166,6 +32166,11 @@ async def handle_auto_command(msg: dict):
             mime_type="text/csv")
         sent_any["v"] = True
 
+    async def _on_run_error(err_text, run_no, run_total):
+        # One run failed but the sequence continues -- tell the user
+        # which run, without stopping the rest.
+        await send_msg(chat_id, f"❌ {err_text}\n⏭️ বাকি run চলতে থাকবে...")
+
     from atlas_autoscrape import run_auto_click_sequence
     run_count_for_timeout = sum(1 for l in lines if l.strip() in ("---", "***")) + 1
     # Hard ceiling for the WHOLE /auto flow (all runs combined), so any
@@ -32176,7 +32181,7 @@ async def handle_auto_command(msg: dict):
     try:
         try:
             html_results = await asyncio.wait_for(
-                run_auto_click_sequence(lines, progress_cb=_progress, on_run_complete=_on_run_complete),
+                run_auto_click_sequence(lines, progress_cb=_progress, on_run_complete=_on_run_complete, on_run_error=_on_run_error),
                 timeout=overall_timeout_s,
             )
         except asyncio.TimeoutError:
