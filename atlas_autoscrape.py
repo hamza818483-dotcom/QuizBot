@@ -609,6 +609,11 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
     still works correctly for the remaining steps.
     """
     total = len(lines)
+    try:
+        page.set_default_timeout(20000)
+        page.set_default_navigation_timeout(30000)
+    except Exception:
+        pass
     processed_subs = list(seed_processed_subs) if seed_processed_subs else []
     for i, raw_line in enumerate(lines, 1):
         if i <= skip_from_line:
@@ -639,6 +644,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                 sub_steps.append(part)
         for sub in sub_steps:
             sub = unicodedata.normalize("NFC", sub)
+            sub = re.sub(r"\s*\([0-9০-৯]+\)\s*$", "", sub).strip() or sub
             # Recompute subject context every step by scanning everything
             # processed so far in this run (stateless -- avoids relying on
             # a single click-succeeded code path to update it).
@@ -790,7 +796,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                         # the viewport -- walk down while polling so a
                         # below-the-fold card actually enters the DOM.
                         await page.evaluate(
-                            "() => window.scrollBy(0, Math.max(300, window.innerHeight * 0.8))")
+                            "() => { window.scrollBy(0, Math.max(300, window.innerHeight * 0.8)); document.querySelectorAll('*').forEach(el=>{ if(el.scrollWidth>el.clientWidth+20) el.scrollLeft+=Math.max(200, el.clientWidth*0.8); }); }")
                     except Exception:
                         pass
                     try:
@@ -888,7 +894,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                         """(target) => {
                             const norm = s => (s || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
                             const wanted = norm(target);
-                            const re = new RegExp('^' + wanted.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&') + '\\\\s*[0-9০-৯]*');
+                            const re = new RegExp('^' + wanted.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&') + '\\\\s*\\\\(?[0-9০-৯]*\\\\)?\\\\s*$');
                             const all = Array.from(document.querySelectorAll('button, a, [data-event], [role="button"], div, span, li'));
                             let best = null, bestLen = Infinity;
                             for (const el of all) {
@@ -1133,6 +1139,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                                 await new Promise(r => setTimeout(r, 200));
                             }
                             window.scrollTo(0, 0);
+                            for (const el of document.querySelectorAll('*')) { if (el.scrollWidth > el.clientWidth + 20) { for (let x=0;x<el.scrollWidth;x+=200){ el.scrollLeft=x; await new Promise(r=>setTimeout(r,60)); } el.scrollLeft=0; } }
                         }
                     """)
                 except Exception:
@@ -1152,7 +1159,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                                 if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
                                 if (norm(el.textContent) === wanted) return el;
                             }
-                            const re = new RegExp('^' + wanted.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&') + '\\\\s*[0-9০-৯]*');
+                            const re = new RegExp('^' + wanted.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&') + '\\\\s*\\\\(?[0-9০-৯]*\\\\)?\\\\s*$');
                             let best = null, bestLen = Infinity;
                             for (const el of all) {
                                 if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
@@ -1229,11 +1236,17 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                     f"বানান/স্পেসিং ঠিক আছে কিনা চেক করুন।"
                 )
             logger.info(f"[/auto] step {i}/{total} sub={sub!r}: matched via {match_method}")
-            if locator is not None:
-                await locator.click(timeout=CLICK_TIMEOUT_MS)
-            else:
-                await element_handle.as_element().scroll_into_view_if_needed()
-                await element_handle.as_element().click(timeout=CLICK_TIMEOUT_MS)
+            try:
+                if locator is not None:
+                    await locator.scroll_into_view_if_needed(timeout=5000)
+                    await locator.click(timeout=CLICK_TIMEOUT_MS)
+                else:
+                    _el = element_handle.as_element()
+                    await _el.evaluate("el => el.scrollIntoView({block:'center', inline:'center'})")
+                    await _el.scroll_into_view_if_needed(timeout=5000)
+                    await _el.click(timeout=CLICK_TIMEOUT_MS)
+            except Exception as _ce:
+                raise AutoScrapeError(f"রান {run_no}/{run_total}, ধাপ {i}/{total}: \"{sub}\" click timeout/fail: {_ce}")
             await page.wait_for_timeout(400)  # small gap between multi-selects
             processed_subs.append(sub)
 
