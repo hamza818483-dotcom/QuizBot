@@ -360,6 +360,115 @@ async def _topicwise_back_to_subjects(page, target):
     return True
 
 
+def _topicwise_chips_changed(pre, post):
+    """Click-effect evidence: post chapterChips differ from pre and
+    questions are present. The target subject chip may legitimately
+    REMAIN in post chips (subject row stays visible next to chapter
+    chips, or a chapter name starts with the subject name) -- that
+    must not turn a working click into a verify FAIL."""
+    pre_chips = (pre or {}).get("chapterChips") or []
+    post_chips = (post or {}).get("chapterChips") or []
+    return bool(pre_chips) and bool(post_chips) and post_chips != pre_chips \
+        and bool((post or {}).get("questions"))
+
+
+async def _topicwise_chip_texts(page):
+    """All count-chip texts near the top, for /error debug when a
+    topicwise subject (e.g. BSc সাধারণ গণিত) is not found -- shows the
+    exact pill spellings the bot page actually rendered."""
+    try:
+        return await _bounded_evaluate(page, """() => {
+            const norm = s => (s || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
+            const chipRe = /^.+\\s*\\([0-9\\u09e6-\\u09ef]+\\)$/;
+            const out = [];
+            for (const el of document.querySelectorAll('button, a, [role="button"], div, span, li')) {
+                const r = el.getBoundingClientRect();
+                if (!r.width || !r.height || r.top > 900) continue;
+                const t = norm(el.textContent);
+                if (t && t.length <= 80 && chipRe.test(t) && !out.includes(t)) out.push(t);
+            }
+            return out.slice(0, 30);
+        }""", timeout=10)
+    except Exception as e:
+        return [f"chip-probe-error: {e}"][:1]
+
+
+async def _topicwise_find_subject(page, target):
+    """Find a topicwise subject pill tolerant of spelling-form drift:
+    count suffix stripped, ZWJ/ZWNJ removed, য়/ড়/ঢ় decomposed forms
+    and ণ/ন folded, whitespace ignored; exact base first, then folded
+    exact, then suffix/contains. If not in DOM, sweep horizontal pill
+    scrollers (virtualized rows may only render visible pills, e.g.
+    BSc সাধারণ গণিত) and search at each scroll position.
+    Returns an ElementHandle or None."""
+    try:
+        handle = await _bounded_evaluate_handle(page, """async (target) => {
+            const norm = s => (s || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
+            const fold = s => norm(s)
+                .split('\\u200b').join('').split('\\u200c').join('')
+                .split('\\u200d').join('').split('\\ufeff').join('')
+                .split('\\u09df').join('\\u09af').split('\\u09dc').join('\\u09a1')
+                .split('\\u09dd').join('\\u09a2').split('\\u09a3').join('\\u09a8')
+                .replace(/\\s+/g, '');
+            const wanted = norm(target), wantedFold = fold(target);
+            const stripCount = t => t
+                .replace(/\\s*\\([0-9\\u09e6-\\u09ef]+\\)\\s*$/, '')
+                .replace(/\\s+[0-9\\u09e6-\\u09ef]+\\s*$/, '').trim();
+            const search = () => {
+                let best = null;
+                for (const el of document.querySelectorAll('button, a, [role="button"], div, span, li')) {
+                    const r = el.getBoundingClientRect();
+                    if (!r.width || !r.height || r.top > 900) continue;
+                    const t = norm(el.textContent);
+                    if (!t || t.length > 80) continue;
+                    const base = stripCount(t);
+                    if (!base) continue;
+                    const bf = fold(base);
+                    let score = -1;
+                    if (base === wanted) score = 0;
+                    else if (bf === wantedFold) score = 1;
+                    else if (bf.length >= 4 && wantedFold.length >= 4
+                             && (bf.endsWith(wantedFold) || wantedFold.endsWith(bf))) score = 2;
+                    else if (wantedFold.length >= 4 && bf.includes(wantedFold)) score = 3;
+                    if (score < 0) continue;
+                    const area = r.width * r.height;
+                    if (!best || score < best.score
+                        || (score === best.score && area < best.area)) best = {el, score, area};
+                }
+                return best ? best.el : null;
+            };
+            let hit = search();
+            if (hit) return hit;
+            const scrollers = [];
+            for (const el of document.querySelectorAll('*')) {
+                const r = el.getBoundingClientRect();
+                if (r.top < 900 && el.scrollWidth > el.clientWidth + 20
+                    && el.clientWidth > 100) scrollers.push(el);
+            }
+            scrollers.sort((a, b) => b.clientWidth - a.clientWidth);
+            for (const sc of scrollers.slice(0, 3)) {
+                const max = sc.scrollWidth - sc.clientWidth;
+                for (let x = 0; x <= max; x += Math.max(150, sc.clientWidth * 0.7)) {
+                    sc.scrollLeft = x;
+                    await new Promise(r => setTimeout(r, 150));
+                    hit = search();
+                    if (hit) return hit;
+                    if (x >= max) break;
+                }
+                sc.scrollLeft = max;
+                await new Promise(r => setTimeout(r, 150));
+                hit = search();
+                if (hit) return hit;
+            }
+            return null;
+        }""", target, timeout=30)
+        is_null = await _bounded_evaluate(page, "(h) => h === null", handle)
+        return None if is_null else handle
+    except Exception as e:
+        logger.warning(f"[/auto] topicwise subject search failed for {target!r}: {e}")
+        return None
+
+
 # Some category cards (একাডেমিক / মূলবই / মেডিকেল / ভার্সিটি 'ক') render as a
 # single flattened image with the label baked in, AND their internal URL
 # slug has no derivable relation to the Bengali label or to each other
@@ -1096,11 +1205,33 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                     processed_subs.append(sub)
                     logger.info(f"[/auto] step {i}/{total} sub={sub!r}: already selected (back pill + chapter/question present), skipping subject search")
                     continue
+                if not _st.get("countTab") and not _st.get("chapterChips"):
+                    # Subject row may still be rendering -- poll briefly
+                    # before searching, else subject reads NOT FOUND.
+                    for _ in range(16):
+                        await page.wait_for_timeout(500)
+                        _st = await _topicwise_state(page, sub)
+                        if _st.get("selected") or _st.get("countTab") or _st.get("chapterChips"):
+                            break
+                    if _st.get("selected"):
+                        processed_subs.append(sub)
+                        logger.info(f"[/auto] step {i}/{total} sub={sub!r}: selected while waiting subject row, skipping subject search")
+                        continue
                 if not _st.get("countTab") and _st.get("chapterChips"):
                     await _topicwise_recover_subject_row(page, sub)
             match_method = None
-            locator = page.get_by_text(sub, exact=True).first
+            element_handle = None
+            if _is_topicwise:
+                element_handle = await _topicwise_find_subject(page, sub)
+                if element_handle is not None:
+                    match_method = "topicwise-subject-folded"
+                    logger.info(f"[/auto] step {i}/{total} sub={sub!r}: matched via topicwise folded subject search")
+                else:
+                    logger.warning(f"[/auto] topicwise subject search miss sub={sub!r} state={await _topicwise_state(page, sub)} chips={await _topicwise_chip_texts(page)} url={page.url}")
+            locator = page.get_by_text(sub, exact=True).first if element_handle is None else None
             try:
+                if locator is None:
+                    raise RuntimeError("topicwise subject already matched")
                 await locator.wait_for(state="visible", timeout=CLICK_TIMEOUT_MS)
                 match_method = "exact-text"
             except Exception:
@@ -1118,7 +1249,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                 poll_elapsed_ms = 0
                 poll_max_ms = 25000
                 poll_step_ms = 2000
-                while poll_elapsed_ms < poll_max_ms:
+                while element_handle is None and poll_elapsed_ms < poll_max_ms:
                     await page.wait_for_timeout(poll_step_ms)
                     poll_elapsed_ms += poll_step_ms
                     if poll_elapsed_ms % 10000 == 0:
@@ -1155,7 +1286,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
             # on the page. Strip a leading "পুনরায় " and retry once with
             # the bare label before falling through to the generic
             # JS/partial fallbacks.
-            if locator is None and sub.startswith("পুনরায় "):
+            if locator is None and element_handle is None and sub.startswith("পুনরায় "):
                 alias = sub[len("পুনরায় "):].strip()
                 if alias:
                     alias_locator = page.get_by_text(alias, exact=True).first
@@ -1170,7 +1301,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                     except Exception:
                         locator = None
 
-            element_handle = None  # used for the JS-normalized fallback (bypasses locator)
+            # element_handle may already hold the topicwise subject match above
             if locator is None:
                 # Fallback A+B combined, JS-side: Bengali text can be
                 # represented in two different Unicode forms for the same
@@ -1526,6 +1657,11 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                     processed_subs.append(sub)
                     logger.info(f"[/auto] step {i}/{total} sub={sub!r}: not-found check found chapter/question state -- success, not an error")
                     continue
+                await _topicwise_recover_subject_row(page, sub)
+                element_handle = await _topicwise_find_subject(page, sub)
+                if element_handle is not None:
+                    match_method = "topicwise-subject-folded (not-found retry)"
+                    logger.info(f"[/auto] step {i}/{total} sub={sub!r}: matched via topicwise folded search after subject-row recover")
             if locator is None and element_handle is None:
                 try:
                     _candidates_dump = await _bounded_evaluate(page, 
@@ -1568,6 +1704,8 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                     )
                 except Exception:
                     _targeted_probe = []
+                if _is_topicwise:
+                    logger.error(f"[/auto] topicwise NOT FOUND debug sub={sub!r} state={await _topicwise_state(page, sub)} chips={await _topicwise_chip_texts(page)} pill={await _topicwise_pill_debug(page, sub)} url={page.url}")
                 logger.error(
                     f"[/auto] step {i}/{total} sub={sub!r} NOT FOUND. "
                     f"subject_context={current_subject!r}, "
@@ -1610,8 +1748,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                         if _st.get("selected"):
                             return True
                         _post_chips = _st.get("chapterChips") or []
-                        if _post_chips and _post_chips != (_pre_state.get("chapterChips") or []) and \
-                                not any(c.startswith(sub) for c in _post_chips) and _st.get("questions"):
+                        if _topicwise_chips_changed(_pre_state, _st):
                             return True
                         if _pre_state.get("countTab") and not _st.get("countTab") and (
                                 _st.get("backPill") or _st.get("chevronBack") or _st.get("svgBack")
@@ -1662,9 +1799,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                               pass
                           else:
                             _st = await _topicwise_state(page, sub)
-                            _post_chips = _st.get("chapterChips") or []
-                            if _st.get("selected") or (_post_chips and _post_chips != (_pre_state.get("chapterChips") or [])
-                                    and not any(c.startswith(sub) for c in _post_chips) and _st.get("questions")):
+                            if _st.get("selected") or _topicwise_chips_changed(_pre_state, _st):
                               pass  # chapter/question present = success
                             else:
                               logger.error(f"[/auto] topicwise verify FAIL sub={sub!r} pre={_pre_state} post={_st} pill={await _topicwise_pill_debug(page, sub)}")
