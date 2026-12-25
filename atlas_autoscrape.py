@@ -60,6 +60,35 @@ CHORCHA_BASE_URL = "https://chorcha.net"
 CLICK_TIMEOUT_MS = 15000
 SETTLE_WAIT_MS = 1500
 
+# --- Stall guards (2026-12-25 topicwise hang) ---
+# Playwright page.evaluate() has NO default timeout: a JS scroll loop on
+# an infinite/lazy list (topicwise archive: scrolling grows scrollHeight,
+# premium gate after 25 questions) never returned, so step 3/3 hung
+# 20+ min with no error (only the 1500s per-run cap would fire).
+# Every evaluate/evaluate_handle now goes through a hard wait_for bound,
+# every JS scroll loop is iteration+time capped, and progress callbacks
+# cannot hang the run either.
+EVALUATE_TIMEOUT_S = 45
+
+async def _bounded_evaluate(page, script, arg=None, timeout=EVALUATE_TIMEOUT_S):
+    if arg is None:
+        return await asyncio.wait_for(page.evaluate(script), timeout=timeout)
+    return await asyncio.wait_for(page.evaluate(script, arg), timeout=timeout)
+
+async def _bounded_evaluate_handle(page, script, arg=None, timeout=EVALUATE_TIMEOUT_S):
+    if arg is None:
+        return await asyncio.wait_for(page.evaluate_handle(script), timeout=timeout)
+    return await asyncio.wait_for(page.evaluate_handle(script, arg), timeout=timeout)
+
+async def _safe_progress(progress_cb, *args):
+    if not progress_cb:
+        return
+    try:
+        await asyncio.wait_for(progress_cb(*args), timeout=15)
+    except Exception:
+        pass
+
+
 # Some category cards (একাডেমিক / মূলবই / মেডিকেল / ভার্সিটি 'ক') render as a
 # single flattened image with the label baked in, AND their internal URL
 # slug has no derivable relation to the Bengali label or to each other
@@ -132,7 +161,7 @@ async def _resolve_chorcha_token() -> str:
     session expires), CHORCHA_TOKEN env var as fallback. Never logged."""
     try:
         from core import chorcha_token_get
-        tok = await chorcha_token_get()
+        tok = await asyncio.wait_for(chorcha_token_get(), timeout=10)
         if tok:
             return tok
     except Exception as e:
@@ -378,7 +407,7 @@ async def _wait_for_mcq_count_stable(page, progress_cb=None, run_no=1, run_total
 
     async def _try_read_expected_total():
         try:
-            text = await page.evaluate("() => document.body.innerText")
+            text = await _bounded_evaluate(page, "() => document.body.innerText")
         except Exception:
             return None
         # Require the stronger/more specific anchor ("X টি প্রশ্ন" or "X টা
@@ -400,9 +429,10 @@ async def _wait_for_mcq_count_stable(page, progress_cb=None, run_no=1, run_total
         return max(values) if values else None
 
     last_scroll_y = {"v": 0}
-    while elapsed < max_wait_ms:
+    _wait_deadline = time.monotonic() + max_wait_ms / 1000.0
+    while time.monotonic() < _wait_deadline:
         try:
-            new_y = await page.evaluate("""
+            new_y = await _bounded_evaluate(page, """
                 async (fromY) => {
                     // Smaller step (half a viewport, floor 250px) and a longer
                     // per-step pause than before -- a fast, large jump can
@@ -412,10 +442,11 @@ async def _wait_for_mcq_count_stable(page, progress_cb=None, run_no=1, run_total
                     // a real page where ~11 consecutive questions were never
                     // rendered because of exactly this). Finer, slower steps
                     // give every card's trigger zone time to be entered.
-                    const step = Math.max(250, window.innerHeight * 0.5);
+                    const step = Math.max(250, window.innerHeight * 0.5, document.body.scrollHeight / 400);
                     let y = fromY;
                     const target = document.body.scrollHeight;
-                    while (y < target) {
+                    let _n = 0; const _t0 = Date.now();
+                    while (y < target && _n++ < 500 && Date.now() - _t0 < 35000) {
                         y = Math.min(y + step, target);
                         window.scrollTo(0, y);
                         await new Promise(r => setTimeout(r, 150));
@@ -429,7 +460,7 @@ async def _wait_for_mcq_count_stable(page, progress_cb=None, run_no=1, run_total
         except Exception:
             pass
         try:
-            body_text = await page.evaluate("() => document.body.innerText")
+            body_text = await _bounded_evaluate(page, "() => document.body.innerText")
         except Exception:
             body_text = ""
 
@@ -476,9 +507,15 @@ async def _wait_for_mcq_count_stable(page, progress_cb=None, run_no=1, run_total
         else:
             stale_polls = 0
         last_count = count
+        if stale_polls >= 3 and count > 0 and ("প্রিমিয়ামে আপগ্রেড" in body_text or "প্রিমিয়াম" in body_text and "আপগ্রেড" in body_text):
+            logger.info(f"[/auto] premium gate reached, count stable at {count} -- capturing what is visible")
+            if progress_cb:
+                await _safe_progress(progress_cb, count, expected_total or count,
+                    f"[run {run_no}/{run_total}] প্রিমিয়াম গেট -- দৃশ্যমান {count}টা MCQ নিয়ে CSV বানানো হচ্ছে")
+            break
         await page.wait_for_timeout(poll_ms)
         elapsed += poll_ms
-        if stale_polls >= 45:
+        if stale_polls >= 20:
             # ~15s with zero growth AND no end-marker -- likely a page
             # that never shows the marker (e.g. a short list with no
             # "no more" footer). Stop here rather than burning the full
@@ -508,17 +545,18 @@ async def _wait_for_mcq_count_stable(page, progress_cb=None, run_no=1, run_total
     # another chance to render before we grab the final HTML.
     pre_repass_count = last_count
     try:
-        await page.evaluate("window.scrollTo(0, 0)")
+        await _bounded_evaluate(page, "window.scrollTo(0, 0)")
         await page.wait_for_timeout(150)
-        await page.evaluate("""
+        await _bounded_evaluate(page, """
             async () => {
                 // Same slower/finer step as the main polling loop, for the
                 // same reason: fast large jumps can skip a lazy loader's
                 // trigger zone for a whole chunk of cards.
-                const step = Math.max(250, window.innerHeight * 0.5);
+                const step = Math.max(250, window.innerHeight * 0.5, document.body.scrollHeight / 400);
                 let y = 0;
                 const target = document.body.scrollHeight;
-                while (y < target) {
+                let _n = 0; const _t0 = Date.now();
+                    while (y < target && _n++ < 500 && Date.now() - _t0 < 35000) {
                     y = Math.min(y + step, target);
                     window.scrollTo(0, y);
                     await new Promise(r => setTimeout(r, 150));
@@ -542,7 +580,7 @@ async def _wait_for_mcq_count_stable(page, progress_cb=None, run_no=1, run_total
     # Scroll back to top so screenshots/DOM order reads naturally (no
     # functional effect on HTML extraction, just tidy).
     try:
-        await page.evaluate("window.scrollTo(0, 0)")
+        await _bounded_evaluate(page, "window.scrollTo(0, 0)")
     except Exception:
         pass
     return last_count, expected_total
@@ -624,7 +662,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
 
         if progress_cb:
             label = line if run_total == 1 else f"[run {run_no}/{run_total}] {line}"
-            await progress_cb(i, total, label)
+            await _safe_progress(progress_cb, i, total, label)
 
         # --- comma-separated sub-steps: each can be "input:..." or
         # a plain click label. Executed strictly in left-to-right
@@ -688,7 +726,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                 if _url_part.startswith("http"):
                     try:
                         from core import auto_link_map_set
-                        await auto_link_map_set(_label_part, _url_part, context=current_subject or "")
+                        await asyncio.wait_for(auto_link_map_set(_label_part, _url_part, context=current_subject or ""), timeout=10)
                     except Exception as e:
                         logger.warning(f"[/auto] auto_link_map_set failed for {_label_part!r}: {e}")
                     try:
@@ -717,7 +755,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
             _saved_url_early = None
             if _alm_get is not None:
                 try:
-                    _saved_url_early = await _alm_get(sub, context=current_subject or "")
+                    _saved_url_early = await asyncio.wait_for(_alm_get(sub, context=current_subject or ""), timeout=10)
                 except Exception:
                     _saved_url_early = None
             if _saved_url_early:
@@ -739,7 +777,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
             _cache_from_url = page.url
             try:
                 from core import auto_click_cache_get
-                _cached_target = await auto_click_cache_get(_cache_from_url, sub)
+                _cached_target = await asyncio.wait_for(auto_click_cache_get(_cache_from_url, sub), timeout=10)
             except Exception:
                 _cached_target = None
             if _cached_target:
@@ -754,7 +792,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                     # re-verify the exact label is present (the label may
                     # legitimately not repeat on the destination page).
                     try:
-                        _body_len = await page.evaluate("() => document.body.innerText.length")
+                        _body_len = await _bounded_evaluate(page, "() => document.body.innerText.length")
                     except Exception:
                         _body_len = 999  # evaluate failed -- don't block on this check
                     if _body_len < 20:
@@ -791,11 +829,14 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                 while poll_elapsed_ms < poll_max_ms:
                     await page.wait_for_timeout(poll_step_ms)
                     poll_elapsed_ms += poll_step_ms
+                    if poll_elapsed_ms % 10000 == 0:
+                        await _safe_progress(progress_cb, i, total,
+                            f"[run {run_no}/{run_total}] ধাপ {i}/{total}: \"{sub}\" খোঁজা হচ্ছে... ({poll_elapsed_ms // 1000}s)")
                     try:
                         # Lazy-loaded card lists only render rows near
                         # the viewport -- walk down while polling so a
                         # below-the-fold card actually enters the DOM.
-                        await page.evaluate(
+                        await _bounded_evaluate(page, 
                             "() => { window.scrollBy(0, Math.max(300, window.innerHeight * 0.8)); document.querySelectorAll('*').forEach(el=>{ if(el.scrollWidth>el.clientWidth+20) el.scrollLeft+=Math.max(200, el.clientWidth*0.8); }); }")
                     except Exception:
                         pass
@@ -851,7 +892,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                 # via JS's String.normalize("NFC"), which normalizes both
                 # sides consistently.
                 try:
-                    element_handle = await page.evaluate_handle(
+                    element_handle = await _bounded_evaluate_handle(page, 
                         """(target) => {
                             const norm = s => (s || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
                             const wanted = norm(target);
@@ -873,7 +914,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                         }""",
                         sub,
                     )
-                    is_null = await page.evaluate("(h) => h === null", element_handle)
+                    is_null = await _bounded_evaluate(page, "(h) => h === null", element_handle)
                     if is_null:
                         element_handle = None
                     else:
@@ -890,7 +931,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                 # regex match: label followed by optional whitespace and
                 # a number, anchored at the start of the element's text.
                 try:
-                    element_handle = await page.evaluate_handle(
+                    element_handle = await _bounded_evaluate_handle(page, 
                         """(target) => {
                             const norm = s => (s || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
                             const wanted = norm(target);
@@ -908,7 +949,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                         }""",
                         sub,
                     )
-                    is_null = await page.evaluate("(h) => h === null", element_handle)
+                    is_null = await _bounded_evaluate(page, "(h) => h === null", element_handle)
                     if is_null:
                         element_handle = None
                     else:
@@ -932,7 +973,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                 # "বিস্তার ও সংরক্ষণ, জী" against the real button text.
                 sub_for_match = re.sub(r'(\.\.\.|…)\s*$', '', sub).strip() or sub
                 try:
-                    element_handle = await page.evaluate_handle(
+                    element_handle = await _bounded_evaluate_handle(page, 
                         """(target) => {
                             const norm = s => (s || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
                             const wanted = norm(target);
@@ -960,7 +1001,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                         }""",
                         sub_for_match,
                     )
-                    is_null = await page.evaluate("(h) => h === null", element_handle)
+                    is_null = await _bounded_evaluate(page, "(h) => h === null", element_handle)
                     if is_null:
                         element_handle = None
                     else:
@@ -1000,7 +1041,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                 # user-taught mappings extend it without a code change.
                 try:
                     from core import auto_link_map_get
-                    saved_url = await auto_link_map_get(sub, context=current_subject or "")
+                    saved_url = await asyncio.wait_for(auto_link_map_get(sub, context=current_subject or ""), timeout=10)
                 except Exception:
                     saved_url = None
                 if saved_url:
@@ -1035,7 +1076,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                 # label's length) to avoid accidentally clicking the wrong
                 # button on a genuinely-wrong or ambiguous label.
                 try:
-                    candidates = await page.evaluate(
+                    candidates = await _bounded_evaluate(page, 
                         """() => {
                             const norm = s => (s || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
                             const all = Array.from(document.querySelectorAll('button, a, [data-event], [role="button"], div, span, li'));
@@ -1091,7 +1132,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
 
                 if fuzzy_target:
                     try:
-                        element_handle = await page.evaluate_handle(
+                        element_handle = await _bounded_evaluate_handle(page, 
                             """(target) => {
                                 const norm = s => (s || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
                                 const wanted = norm(target);
@@ -1106,7 +1147,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                             }""",
                             fuzzy_target,
                         )
-                        is_null = await page.evaluate("(h) => h === null", element_handle)
+                        is_null = await _bounded_evaluate(page, "(h) => h === null", element_handle)
                         if is_null:
                             element_handle = None
                         else:
@@ -1129,24 +1170,24 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                 # render the target until scrolled into view -- scroll
                 # the whole page stepwise first, then search again.
                 try:
-                    await page.evaluate("""
+                    await _bounded_evaluate(page, """
                         async () => {
-                            const step = Math.max(300, window.innerHeight * 0.6);
-                            let y = 0;
-                            while (y < document.body.scrollHeight) {
+                            const step = Math.max(300, window.innerHeight * 0.6, document.body.scrollHeight / 200);
+                            let y = 0; let _n = 0; const _t0 = Date.now();
+                            while (y < document.body.scrollHeight && _n++ < 250 && Date.now() - _t0 < 20000) {
                                 y += step;
                                 window.scrollTo(0, y);
                                 await new Promise(r => setTimeout(r, 200));
                             }
                             window.scrollTo(0, 0);
-                            for (const el of document.querySelectorAll('*')) { if (el.scrollWidth > el.clientWidth + 20) { for (let x=0;x<el.scrollWidth;x+=200){ el.scrollLeft=x; await new Promise(r=>setTimeout(r,60)); } el.scrollLeft=0; } }
+                            for (const el of document.querySelectorAll('*')) { if (Date.now() - _t0 > 25000) break; if (el.scrollWidth > el.clientWidth + 20) { for (let x=0;x<el.scrollWidth && Date.now()-_t0<25000;x+=400){ el.scrollLeft=x; await new Promise(r=>setTimeout(r,40)); } el.scrollLeft=0; } }
                         }
                     """)
                 except Exception:
                     pass
                 await page.wait_for_timeout(3000)
                 try:
-                    element_handle = await page.evaluate_handle(
+                    element_handle = await _bounded_evaluate_handle(page, 
                         """(target) => {
                             const norm = s => (s || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
                             const wanted = norm(target);
@@ -1172,7 +1213,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                         }""",
                         sub,
                     )
-                    is_null = await page.evaluate("(h) => h === null", element_handle)
+                    is_null = await _bounded_evaluate(page, "(h) => h === null", element_handle)
                     if is_null:
                         element_handle = None
                     else:
@@ -1183,7 +1224,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
 
             if locator is None and element_handle is None:
                 try:
-                    _candidates_dump = await page.evaluate(
+                    _candidates_dump = await _bounded_evaluate(page, 
                         """() => {
                             const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
                             const all = Array.from(document.querySelectorAll('button, a, [data-event], [role="button"]'));
@@ -1205,7 +1246,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                     # general dump above (e.g. buried among 50+ board-list
                     # cards that sort earlier in DOM order).
                     _fragment = sub[:4] if len(sub) >= 4 else sub
-                    _targeted_probe = await page.evaluate(
+                    _targeted_probe = await _bounded_evaluate(page, 
                         """(frag) => {
                             const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
                             const all = Array.from(document.querySelectorAll('*'));
@@ -1264,7 +1305,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
             if page.url != _cache_from_url:
                 try:
                     from core import auto_click_cache_set
-                    await auto_click_cache_set(_cache_from_url, sub, page.url)
+                    await asyncio.wait_for(auto_click_cache_set(_cache_from_url, sub, page.url), timeout=10)
                 except Exception as e:
                     logger.warning(f"[/auto] auto_click_cache_set failed for {sub!r}: {e}")
             else:
@@ -1311,14 +1352,15 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
     # final captured HTML.
     try:
         pre_final_count = await page.locator(_diag_card_selector).count()
-        await page.evaluate("window.scrollTo(0, 0)")
+        await _bounded_evaluate(page, "window.scrollTo(0, 0)")
         await page.wait_for_timeout(150)
-        await page.evaluate("""
+        await _bounded_evaluate(page, """
             async () => {
-                const step = Math.max(250, window.innerHeight * 0.5);
+                const step = Math.max(250, window.innerHeight * 0.5, document.body.scrollHeight / 400);
                 let y = 0;
                 const target = document.body.scrollHeight;
-                while (y < target) {
+                let _n = 0; const _t0 = Date.now();
+                    while (y < target && _n++ < 500 && Date.now() - _t0 < 35000) {
                     y = Math.min(y + step, target);
                     window.scrollTo(0, y);
                     await new Promise(r => setTimeout(r, 150));
@@ -1332,11 +1374,11 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
             await page.wait_for_timeout(800)
         else:
             logger.info(f"[/auto] final verification pass: no change ({pre_final_count} cards, confirmed stable)")
-        await page.evaluate("window.scrollTo(0, 0)")
+        await _bounded_evaluate(page, "window.scrollTo(0, 0)")
     except Exception as e_final:
         logger.warning(f"[/auto] final verification pass failed (non-fatal): {e_final}")
 
-    html = await page.content()
+    html = await asyncio.wait_for(page.content(), timeout=30)
     _parser_selector = "div[class*='rounded-xl'][class*='p-5'], div[class*='rounded-xl'][class*='pb-6']"
     try:
         final_card_count = await page.locator(_parser_selector).count()
@@ -1356,14 +1398,15 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
     best_html, best_count = html, (final_card_count or 0)
     for _retry in range(2):
         try:
-            await page.evaluate("window.scrollTo(0, 0)")
+            await _bounded_evaluate(page, "window.scrollTo(0, 0)")
             await page.wait_for_timeout(150)
-            await page.evaluate("""
+            await _bounded_evaluate(page, """
                 async () => {
-                    const step = Math.max(250, window.innerHeight * 0.5);
+                    const step = Math.max(250, window.innerHeight * 0.5, document.body.scrollHeight / 400);
                     let y = 0;
                     const target = document.body.scrollHeight;
-                    while (y < target) {
+                    let _n = 0; const _t0 = Date.now();
+                    while (y < target && _n++ < 500 && Date.now() - _t0 < 35000) {
                         y = Math.min(y + step, target);
                         window.scrollTo(0, y);
                         await new Promise(r => setTimeout(r, 150));
@@ -1374,9 +1417,9 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
             recheck_count = await page.locator(_parser_selector).count()
             if recheck_count > best_count:
                 logger.warning(f"[/auto] SAFETY RETRY {_retry+1}: found {recheck_count} cards (was {best_count}) -- recapturing HTML")
-                await page.evaluate("window.scrollTo(0, 0)")
+                await _bounded_evaluate(page, "window.scrollTo(0, 0)")
                 await page.wait_for_timeout(150)
-                new_html = await page.content()
+                new_html = await asyncio.wait_for(page.content(), timeout=30)
                 best_html, best_count = new_html, recheck_count
             else:
                 logger.info(f"[/auto] safety retry {_retry+1}: no improvement ({recheck_count} cards), stopping retries")
@@ -1386,7 +1429,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
             break
     html = best_html
     try:
-        await page.evaluate("window.scrollTo(0, 0)")
+        await _bounded_evaluate(page, "window.scrollTo(0, 0)")
     except Exception:
         pass
 
@@ -1405,7 +1448,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
     # total *card* count elsewhere looking self-consistent.
     async def _count_tagged_cards():
         try:
-            return await page.evaluate("""
+            return await _bounded_evaluate(page, """
                 () => {
                     const cards = document.querySelectorAll(
                         "div[class*='rounded-xl'][class*='p-5'], div[class*='rounded-xl'][class*='pb-6']"
@@ -1428,7 +1471,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
         # ...23, 24, 36... skipping 25-35), that means real questions were
         # never rendered into the DOM at all.
         try:
-            raw = await page.evaluate("""
+            raw = await _bounded_evaluate(page, """
                 () => {
                     const cards = document.querySelectorAll(
                         "div[class*='rounded-xl'][class*='p-5'], div[class*='rounded-xl'][class*='pb-6']"
@@ -1468,17 +1511,18 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
         if prev_tag_count is None and not prev_gaps:
             break
         try:
-            await page.evaluate("window.scrollTo(0, 0)")
+            await _bounded_evaluate(page, "window.scrollTo(0, 0)")
             await page.wait_for_timeout(200)
-            await page.evaluate("""
+            await _bounded_evaluate(page, """
                 async () => {
                     // Slow, fine-grained scroll -- last-resort pass
                     // specifically to give a lazy loader every chance to
                     // fire for cards that were missed the first time.
-                    const step = Math.max(150, window.innerHeight * 0.3);
+                    const step = Math.max(150, window.innerHeight * 0.3, document.body.scrollHeight / 400);
                     let y = 0;
                     const target = document.body.scrollHeight;
-                    while (y < target) {
+                    let _n = 0; const _t0 = Date.now();
+                    while (y < target && _n++ < 500 && Date.now() - _t0 < 35000) {
                         y = Math.min(y + step, target);
                         window.scrollTo(0, y);
                         await new Promise(r => setTimeout(r, 220));
@@ -1495,7 +1539,7 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
         if new_tag_count > prev_tag_count:
             logger.warning(f"[/auto] TAG-VERIFICATION: found MORE real MCQ cards on retry {_tag_retry+1} ({prev_tag_count} -> {new_tag_count}) -- recapturing HTML (would have been missing without this pass)")
             prev_tag_count = new_tag_count
-            html = await page.content()
+            html = await asyncio.wait_for(page.content(), timeout=30)
         else:
             logger.info(f"[/auto] tag-verification stable at {new_tag_count} real MCQ card(s) after retry {_tag_retry+1}, stopping")
             break
@@ -1628,6 +1672,12 @@ async def run_auto_click_sequence(
                 # failing (button not found, timeout, ...) must NOT
                 # kill the remaining runs in a ---/*** sequence.
                 # Report that run's error and continue with the next.
+                async def _heartbeat(_rn=run_no, _t0=time.monotonic()):
+                    while True:
+                        await asyncio.sleep(30)
+                        await _safe_progress(progress_cb, 0, 0,
+                            f"[run {_rn}/{run_total}] চলছে... {int(time.monotonic() - _t0)}s পার হয়েছে")
+                _hb_task = asyncio.ensure_future(_heartbeat())
                 try:
                     html, processed_subs_this_run = await asyncio.wait_for(
                         _run_single_sequence(
@@ -1656,6 +1706,8 @@ async def run_auto_click_sequence(
                             pass
                     prev_run_lines = run_lines
                     continue
+                finally:
+                    _hb_task.cancel()
                 html_results.append(html)
                 prev_run_lines = run_lines
                 prev_processed_subs = processed_subs_this_run
@@ -1676,4 +1728,7 @@ async def run_auto_click_sequence(
                     "\n".join(f"• রান {n}: {m}" for n, m in run_failures))
             return html_results
         finally:
-            await browser.close()
+            try:
+                await asyncio.wait_for(browser.close(), timeout=15)
+            except Exception:
+                pass
