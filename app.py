@@ -32016,8 +32016,12 @@ async def handle_auto_command(msg: dict):
         # with a ✓ so it stays visible, instead of vanishing when the
         # message gets overwritten for the next step.
         _stage_key = re.sub(r'[\d০-৯/]+.*$', '', label).strip()
-        if _last_seen_stage["v"] is not None and _last_seen_stage["v"] != _stage_key:
+        # Heartbeat/search labels for the SAME step must not tick it done;
+        # only a later step index completes the previous step.
+        if (_last_seen_stage["v"] is not None and _last_seen_stage["v"] != _stage_key
+                and i > _last_seen_stage.get("i", 0)):
             _completed_steps.append(f"✅ {_last_seen_label['v']}")
+        _last_seen_stage["i"] = max(_last_seen_stage.get("i", 0), i)
         _last_seen_stage["v"] = _stage_key
         _last_seen_label["v"] = html_lib.escape(label)
 

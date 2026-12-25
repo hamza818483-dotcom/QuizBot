@@ -88,6 +88,44 @@ async def _safe_progress(progress_cb, *args):
     except Exception:
         pass
 
+async def _topicwise_state(page, target):
+    """Probe topicwise archive state for `target` subject.
+    After a subject count-tab click, Chorcha replaces the subject row
+    with a back pill (exact subject name, no count) + chapter pills
+    (name + count) and filters questions below. That state = success,
+    even though the original "subject (count)" tab no longer exists --
+    a retry must NOT search for the subject again and report NOT FOUND.
+    """
+    try:
+        return await _bounded_evaluate(page, """(target) => {
+            const norm = s => (s || '').normalize('NFC').replace(/\\s+/g, ' ').trim();
+            const wanted = norm(target);
+            const esc = wanted.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
+            const countRe = new RegExp('^' + esc + '\\s*\\([0-9০-৯]+\\)$');
+            const chipRe = /^.+\\s*\\([0-9০-৯]+\\)$/;
+            const visible = el => { const r = el.getBoundingClientRect(); const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden'; };
+            let backPill = false, countTab = false;
+            const chapterChips = [];
+            for (const el of document.querySelectorAll('button, a, [role="button"], div, span, li')) {
+                if (!visible(el)) continue;
+                const t = norm(el.textContent);
+                if (!t || t.length > 80) continue;
+                if (t === wanted) backPill = true;
+                if (countRe.test(t)) countTab = true;
+                else if (chipRe.test(t) && !chapterChips.includes(t)) chapterChips.push(t);
+            }
+            const body = norm(document.body ? document.body.innerText : '');
+            const questions = (body.match(/ব্যাখ্যা/g) || []).length;
+            return {backPill, countTab, chapterChips: chapterChips.slice(0, 20),
+                    questions, bodyLen: body.length,
+                    selected: backPill && !countTab && (chapterChips.length > 0 || questions > 0)};
+        }""", target, timeout=10)
+    except Exception:
+        return {"backPill": False, "countTab": False, "chapterChips": [],
+                "questions": 0, "bodyLen": 0, "selected": False}
+
+
 
 # Some category cards (একাডেমিক / মূলবই / মেডিকেল / ভার্সিটি 'ক') render as a
 # single flattened image with the label baked in, AND their internal URL
@@ -806,6 +844,13 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                     # might be stale (page structure changed); don't trust
                     # it blindly if navigating there actually fails.
 
+            _is_topicwise = "টপিক ভিত্তিক প্রশ্ন" in processed_subs
+            if _is_topicwise:
+                _st = await _topicwise_state(page, sub)
+                if _st.get("selected"):
+                    processed_subs.append(sub)
+                    logger.info(f"[/auto] step {i}/{total} sub={sub!r}: already selected (back pill + chapter/question present), skipping subject search")
+                    continue
             match_method = None
             locator = page.get_by_text(sub, exact=True).first
             try:
@@ -1186,6 +1231,12 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                 except Exception:
                     pass
                 await page.wait_for_timeout(3000)
+                if _is_topicwise:
+                    _st = await _topicwise_state(page, sub)
+                    if _st.get("selected"):
+                        processed_subs.append(sub)
+                        logger.info(f"[/auto] step {i}/{total} sub={sub!r}: retry found chapter/question state -- subject already selected, success")
+                        continue
                 try:
                     element_handle = await _bounded_evaluate_handle(page, 
                         """(target) => {
@@ -1222,6 +1273,12 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                 except Exception:
                     element_handle = None
 
+            if locator is None and element_handle is None and _is_topicwise:
+                _st = await _topicwise_state(page, sub)
+                if _st.get("selected"):
+                    processed_subs.append(sub)
+                    logger.info(f"[/auto] step {i}/{total} sub={sub!r}: not-found check found chapter/question state -- success, not an error")
+                    continue
             if locator is None and element_handle is None:
                 try:
                     _candidates_dump = await _bounded_evaluate(page, 
@@ -1277,17 +1334,70 @@ async def _run_single_sequence(page, lines: list, progress_cb, run_no: int, run_
                     f"বানান/স্পেসিং ঠিক আছে কিনা চেক করুন।"
                 )
             logger.info(f"[/auto] step {i}/{total} sub={sub!r}: matched via {match_method}")
-            try:
+            _pre_url = page.url
+            _pre_state = await _topicwise_state(page, sub) if _is_topicwise else {}
+            async def _do_click(js_ancestor=False):
                 if locator is not None:
-                    await locator.scroll_into_view_if_needed(timeout=5000)
-                    await locator.click(timeout=CLICK_TIMEOUT_MS)
+                    if js_ancestor:
+                        await locator.evaluate("el => { const t = el.closest('button,a,[role=button],[data-event]') || el; t.scrollIntoView({block:'center',inline:'center'}); t.click(); }")
+                    else:
+                        await locator.scroll_into_view_if_needed(timeout=5000)
+                        await locator.click(timeout=CLICK_TIMEOUT_MS)
                 else:
                     _el = element_handle.as_element()
-                    await _el.evaluate("el => el.scrollIntoView({block:'center', inline:'center'})")
-                    await _el.scroll_into_view_if_needed(timeout=5000)
-                    await _el.click(timeout=CLICK_TIMEOUT_MS)
+                    if js_ancestor:
+                        await _el.evaluate("el => { const t = el.closest('button,a,[role=button],[data-event]') || el.parentElement || el; t.scrollIntoView({block:'center',inline:'center'}); t.click(); }")
+                    else:
+                        await _el.evaluate("el => el.scrollIntoView({block:'center', inline:'center'})")
+                        await _el.scroll_into_view_if_needed(timeout=5000)
+                        await _el.click(timeout=CLICK_TIMEOUT_MS)
+            async def _click_verified():
+                # Poll for a real effect: navigation, topicwise chapter/
+                # question state, count-tab gone, or body change.
+                for _ in range(20):
+                    await page.wait_for_timeout(500)
+                    if page.url != _pre_url:
+                        return True
+                    if _is_topicwise:
+                        _st = await _topicwise_state(page, sub)
+                        if _st.get("selected"):
+                            return True
+                        if _pre_state.get("countTab") and not _st.get("countTab") and _st.get("backPill"):
+                            return True
+                    else:
+                        try:
+                            _bl = await _bounded_evaluate(page, "() => document.body.innerText.length", timeout=5)
+                        except Exception:
+                            _bl = None
+                        if _bl is not None and _pre_state.get("bodyLen") and abs(_bl - _pre_state["bodyLen"]) > 20:
+                            return True
+                return False
+            if not _is_topicwise:
+                try:
+                    _pre_state = {"bodyLen": await _bounded_evaluate(page, "() => document.body.innerText.length", timeout=5)}
+                except Exception:
+                    _pre_state = {}
+            try:
+                await _do_click()
             except Exception as _ce:
                 raise AutoScrapeError(f"রান {run_no}/{run_total}, ধাপ {i}/{total}: \"{sub}\" click timeout/fail: {_ce}")
+            if not await _click_verified():
+                # Inner span may have swallowed the click -- retry on the
+                # clickable ancestor, then verify again before success.
+                logger.warning(f"[/auto] step {i}/{total} sub={sub!r}: click had no verified effect, retrying via clickable ancestor")
+                try:
+                    await _do_click(js_ancestor=True)
+                except Exception as _ce:
+                    raise AutoScrapeError(f"রান {run_no}/{run_total}, ধাপ {i}/{total}: \"{sub}\" click timeout/fail: {_ce}")
+                if not await _click_verified():
+                    if _is_topicwise:
+                        _st = await _topicwise_state(page, sub)
+                        if _st.get("selected"):
+                            pass  # chapter/question present = success
+                        else:
+                            raise AutoScrapeError(f"রান {run_no}/{run_total}, ধাপ {i}/{total}: \"{sub}\" click-এর পর chapter/question আসেনি (verify fail)।")
+                    else:
+                        logger.warning(f"[/auto] step {i}/{total} sub={sub!r}: click effect unverified (same-page toggle?), continuing")
             await page.wait_for_timeout(400)  # small gap between multi-selects
             processed_subs.append(sub)
 
