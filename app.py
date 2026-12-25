@@ -2361,8 +2361,15 @@ async def auto_csv_download(file_id: str, request: Request):
     filename, data = await get_auto_csv(file_id)
     if data is None:
         return JSONResponse({"error": "not found"}, status_code=404)
+    # Bangla filename raw header-e dile Starlette latin-1 encode fail kore 500
+    # dito. ASCII fallback + RFC 5987 filename* (UTF-8) -- tg-storage pattern.
+    from urllib.parse import quote as _quote_filename
+    safe_name = re.sub(r'["\r\n/\\]', "", str(filename or ""))[:200] or "download.csv"
+    ascii_name = re.sub(r"[^\x20-\x7e]", "_", safe_name)
+    disposition = (f'attachment; filename="{ascii_name}"; '
+                   f"filename*=UTF-8''{_quote_filename(safe_name)}")
     return Response(content=data, media_type="text/csv",
-                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+                    headers={"Content-Disposition": disposition})
 
 
 # /api/auto/run state (2026-12-25 AFMC hang): the old endpoint was
