@@ -2339,6 +2339,51 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
     asyncio.create_task(_lms_job_db_write(job_id, job))
 
 
+
+def _auto_csv_authorized(request: Request) -> bool:
+    import hmac as _hmac
+    key = os.environ.get("AUTO_CSV_KEY", "").strip() or LMS_API_SECRET
+    given = request.headers.get("x-api-secret", "") or request.headers.get("x-queue-key", "")
+    return bool(key) and _hmac.compare_digest(given, key)
+
+@app.get("/api/auto-csv/list")
+async def auto_csv_list(request: Request, limit: int = 100):
+    if not _auto_csv_authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=403)
+    from csv_store import list_auto_csv
+    return JSONResponse({"files": await list_auto_csv(limit)})
+
+@app.get("/api/auto-csv/download/{file_id}")
+async def auto_csv_download(file_id: str, request: Request):
+    if not _auto_csv_authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=403)
+    from csv_store import get_auto_csv
+    filename, data = await get_auto_csv(file_id)
+    if data is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return Response(content=data, media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.post("/api/auto/run")
+async def auto_run_api(request: Request):
+    if not _auto_csv_authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=403)
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    text = (data.get("text") or "").strip()
+    if not text and data.get("lines"):
+        text = "/auto\n" + "\n".join(str(x) for x in data["lines"])
+    if text and not text.startswith("/auto"):
+        text = "/auto\n" + text
+    if not text:
+        return JSONResponse({"error": "text or lines required"}, status_code=400)
+    msg = {"chat": {"id": OWNER_ID}, "from": {"id": OWNER_ID}, "text": text, "message_id": 0}
+    asyncio.create_task(handle_auto_command(msg))
+    return JSONResponse({"ok": True, "accepted": True})
+
 @app.post("/api/gemini-proxy")
 async def gemini_proxy(request: Request):
     """Shared Gemini key pool for the LMS (Atlas AI, MCQ helper, AI Tag ...).
@@ -32164,6 +32209,11 @@ async def handle_auto_command(msg: dict):
         safe_title = re.sub(r"[^\w\u0980-\u09FF\-]+", "_", topic)[:50] or f"ATLAS_AutoScrape_{run_no}"
 
         await _final_stage_update(f"📤 CSV পাঠানো হচ্ছে... ({len(results)}টা MCQ)")
+        try:
+            from csv_store import save_auto_csv
+            await save_auto_csv(f"ATLAS_{safe_title}.csv", topic, len(results), csv_bytes)
+        except Exception as e:
+            logger.warning(f"[/auto] csv mirror save failed (Telegram send continues): {e}")
         await send_document(chat_id, csv_bytes, f"ATLAS_{safe_title}.csv",
             caption=f"📚 {topic}\n📝 মোট MCQ: {len(results)}\n⏱️ সময় লেগেছে: {_fmt_secs(time.time() - _start_time)}\n🕐 শুরু: {_fmt_clock(_start_time)} → 🏁 শেষ: {_fmt_clock(time.time())}\n🚀 ATLAS APP (HTML-parse, no AI-vision)"
                     + (f"\n({run_no}/{run_total})" if run_total > 1 else ""),
