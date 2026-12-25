@@ -32255,7 +32255,11 @@ async def handle_auto_command(msg: dict):
         # immediately while later runs are still processing.
         if is_cancelled(chat_id):
             raise AutoScrapeError("🛑 /cancel দিয়ে বন্ধ করা হয়েছে।")
-        topic = run_line_groups[run_no - 1][-1].strip() if run_no - 1 < len(run_line_groups) else f"run{run_no}"
+        _grp = [x.strip() for x in run_line_groups[run_no - 1] if x.strip()] if run_no - 1 < len(run_line_groups) else []
+        _generic = {"প্রশ্ন দেখো", "প্রশ্ন দেখুন", "eye", "ব্যাখ্যা", "টপিক ভিত্তিক প্রশ্ন", "সালভিত্তিক", "প্র্যাকটিস"}
+        _named = [x.split("=",1)[0].strip() for x in _grp if x.split("=",1)[0].strip() not in _generic and not x.startswith("http")]
+        topic = _named[-1] if _named else (_grp[-1] if _grp else f"run{run_no}")
+        extract_path = " > ".join(_named[-3:]) if _named else topic
         run_tag = f"রান {run_no}/{run_total} · " if run_total > 1 else ""
 
         async def _final_stage_update(text):
@@ -32380,7 +32384,7 @@ async def handle_auto_command(msg: dict):
             _auto_api_note(f"csv mirror save failed run {run_no}", error=f"csv mirror: {e}"[:300])
         try:
             await asyncio.wait_for(send_document(chat_id, csv_bytes, f"ATLAS_{safe_title}.csv",
-                caption=f"📚 {topic}\n📝 মোট MCQ: {len(results)}\n⏱️ সময় লেগেছে: {_fmt_secs(time.time() - _start_time)}\n🕐 শুরু: {_fmt_clock(_start_time)} → 🏁 শেষ: {_fmt_clock(time.time())}\n🚀 ATLAS APP (HTML-parse, no AI-vision)"
+                caption=f"📚 Extract: {extract_path}\n📝 মোট MCQ: {len(results)}\n⏱️ সময় লেগেছে: {_fmt_secs(time.time() - _start_time)}\n🕐 শুরু: {_fmt_clock(_start_time)} → 🏁 শেষ: {_fmt_clock(time.time())}\n🚀 ATLAS APP (HTML-parse, no AI-vision)"
                         + (f"\n({run_no}/{run_total})" if run_total > 1 else ""),
                 mime_type="text/csv"), timeout=240)
             sent_any["v"] = True
@@ -32395,7 +32399,14 @@ async def handle_auto_command(msg: dict):
         # which run, without stopping the rest.
         _auto_api_note(f"run {run_no}/{run_total} error", error=str(err_text)[:500])
         try:
-            await asyncio.wait_for(send_msg(chat_id, f"❌ {err_text}\n⏭️ বাকি run চলতে থাকবে..."), timeout=30)
+            _em = await asyncio.wait_for(send_msg(chat_id, f"❌ {err_text}\n⏭️ বাকি run চলতে থাকবে..."), timeout=30)
+            _emid = (_em or {}).get("result", {}).get("message_id") if isinstance(_em, dict) else None
+            if _emid:
+                async def _del_err():
+                    await asyncio.sleep(30)
+                    try: await tg_post("deleteMessage", {"chat_id": chat_id, "message_id": _emid})
+                    except Exception: pass
+                _spawn_task(_del_err())
         except Exception:
             pass
 
