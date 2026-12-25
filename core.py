@@ -2782,7 +2782,7 @@ async def db_update_cache(cache_id: str, fields: dict):
 
 async def db_get_mcq_cache(cache_id: str) -> dict:
     try:
-        r = await sb_exec(lambda: sb.table("pdf_mcq_cache").select("*").eq("id", cache_id).execute())
+        r = await sb_exec(lambda: sb.table("pdf_mcq_cache").select("*").eq("id", cache_id).limit(1).execute())
         if r.data:
             return r.data[0]
     except Exception as e:
@@ -3100,7 +3100,7 @@ async def db_save_channel(channel_id: str, channel_name: str) -> bool:
 
 async def db_get_channels() -> list:
     try:
-        r = await sb_exec(lambda: sb.table("channels").select("*").execute())
+        r = await sb_exec(lambda: sb.table("channels").select("channel_id,channel_name").limit(500).execute())
         if r.data:
             return r.data
     except Exception as e:
@@ -3162,7 +3162,7 @@ async def db_save_last_quiz(uid: int, st: dict):
 
 async def db_get_last_quiz(uid: int) -> dict:
     try:
-        r = await sb_exec(lambda: sb.table("quiz_last_state").select("*").eq("user_id", uid).execute())
+        r = await sb_exec(lambda: sb.table("quiz_last_state").select("*").eq("user_id", uid).limit(1).execute())
         if r.data:
             row = r.data[0]
             return {

@@ -16370,7 +16370,7 @@ async def handle_bm(msg: dict):
     chat_id = msg["chat"]["id"]
     uid = msg["from"]["id"]
     try:
-        r = await sb_exec(lambda: sb.table("bookmarks").select("*").eq("user_id", uid).order("created_at").execute())
+        r = await sb_exec(lambda: sb.table("bookmarks").select("*").eq("user_id", uid).order("created_at").limit(200).execute())
         bookmarks = r.data or []
         if not bookmarks:
             await send_msg(chat_id, "🔖 কোনো bookmark নেই!\n\nWeb Exam এ 🔖 বাটন চেপে bookmark করো।")
@@ -16466,7 +16466,7 @@ async def handle_bmexam(msg: dict):
     chat_id = msg["chat"]["id"]
     uid = msg["from"]["id"]
     try:
-        r = await sb_exec(lambda: sb.table("bookmarks").select("*").eq("user_id", uid).order("created_at").execute())
+        r = await sb_exec(lambda: sb.table("bookmarks").select("*").eq("user_id", uid).order("created_at").limit(200).execute())
         bookmarks = r.data or []
         if not bookmarks:
             await send_msg(chat_id, "🔖 কোনো bookmark নেই!\n\nWeb Exam এ 🔖 বাটন চেপে bookmark করো।")
@@ -16496,7 +16496,7 @@ async def handle_bmexam(msg: dict):
 async def handle_bmexam_start(chat_id: int, uid: int, uname: str, count_choice: str):
     """User count select করার পর — cache বানিয়ে Quiz Solve/Poll Solve/Web Exam বাটন দাও"""
     try:
-        r = await sb_exec(lambda: sb.table("bookmarks").select("*").eq("user_id", uid).order("created_at").execute())
+        r = await sb_exec(lambda: sb.table("bookmarks").select("*").eq("user_id", uid).order("created_at").limit(200).execute())
         bookmarks = r.data or []
         if not bookmarks:
             await send_msg(chat_id, "🔖 কোনো bookmark নেই!")

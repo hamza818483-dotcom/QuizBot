@@ -622,7 +622,7 @@ async def resume_live_quiz_sessions():
         # simply empty (no crash happened) this correctly finds nothing
         # either and does nothing further.
         try:
-            _sbr = await sb_exec(lambda: sb.table("quiz_sessions_live_backup").select("*").execute())
+            _sbr = await sb_exec(lambda: sb.table("quiz_sessions_live_backup").select("uid,chat_id,quiz_id,cur,tot,right_count,wrong_count,skip_count,timer").limit(500).execute())
             if _sbr and _sbr.data:
                 rows = [
                     {"uid": r["uid"], "chat_id": r["chat_id"], "quiz_id": r["quiz_id"],
