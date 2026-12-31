@@ -40063,11 +40063,11 @@ def _matrix_latex_spans(text):
             out.append((m.start(), m.end(), rows, kind))
     return out
 
-_MX_RENDER_VERSION = 1
+_MX_RENDER_VERSION = 2
 _MX_W, _MX_PAD, _MX_FS = 1080, 40, 46
 _MX_INK, _MX_RULE, _MX_BG = (17, 17, 17), (220, 220, 220), (255, 255, 255)
 _MX_BN_RE = re.compile(r"[\u0980-\u09FF]")
-_MX_FRAC_RE = re.compile(r"\\d?frac\{([^{}]+)\}\{([^{}]+)\}|(?<![\w/])([0-9]+|[A-Za-z])/\(([^()]{1,24})\)")
+_MX_FRAC_RE = re.compile(r"\\d?frac\{([^{}]+)\}\{([^{}]+)\}|\(([^()]{1,40})\)/\(([^()]{1,40})\)|(?<![\w/])([0-9]+|[A-Za-z]|√\([^()]{1,30}\)|√[A-Za-z0-9²³]+)/(\([^()]{1,40}\)|√\([^()]{1,30}\)|√[A-Za-z0-9²³]+)")
 _MX_SUP_RE = re.compile(r"([A-Za-z0-9\)\]])\^\{?(-?[0-9A-Za-z]+)\}?")
 _MX_SUB_RE = re.compile(r"([A-Za-z0-9\)\]])_(\{?[0-9A-Za-z]+\}?)")
 _MX_FONT_CACHE = {}
@@ -40096,6 +40096,10 @@ def _mx_font(kind, size):
                          "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
                          "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
                          "/usr/share/fonts/**/NotoSerif-Regular.ttf"],
+            "symbol": ["/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf",
+                       "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+                       "/usr/share/fonts/**/NotoSansMath-Regular.ttf",
+                       "/usr/share/fonts/**/DejaVuSerif.ttf"],
             "math_bold": ["/usr/share/fonts/truetype/noto/NotoSerif-Bold.ttf",
                           "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
                           "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
@@ -40119,9 +40123,17 @@ def _mx_pretty(s):
                  (r"\lambda", "λ"), (r"\alpha", "α"), (r"\beta", "β"), (r"\infty", "∞"),
                  (r"\neq", "≠"), (r"\le", "≤"), (r"\ge", "≥"), (r"\pm", "±"),
                  (r"\mp", "∓"), (r"\in", "∈"), (r"\det", "det"), (r"\,", " "),
+                 (r"\int", "∫"), (r"\sum", "Σ"), (r"\prod", "∏"), (r"\lim", "lim"),
+                 (r"\partial", "∂"), (r"\sin", "sin"), (r"\cos", "cos"), (r"\tan", "tan"),
+                 (r"\sec", "sec"), (r"\cot", "cot"), (r"\log", "log"), (r"\ln", "ln"),
+                 (r"\to", "→"), (r"\rightarrow", "→"), (r"\infty", "∞"),
                  ("$", ""), (r"\(", ""), (r"\)", ""), (r"\[", ""), (r"\]", "")):
         s = s.replace(a, b)
     s = re.sub(r"\\sqrt\{([^{}]+)\}", r"√(\1)", s)
+    _supmap = str.maketrans("0123456789-+", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺")
+    s = re.sub(r"\^\{(-?[0-9]+)\}", lambda m: m.group(1).translate(_supmap), s)
+    s = re.sub(r"\^(-?[0-9]+)", lambda m: m.group(1).translate(_supmap), s)
+    s = s.replace("^(", "(")
     s = re.sub(r"\\(?:text|mathrm|mathbf|mathit)\{([^{}]+)\}", r"\1", s)
     return s.replace("*", "·")
 
@@ -40137,8 +40149,19 @@ def _mx_text_segments(text):
     text = _mx_norm_scripts(text)
     segs, pos, hits = [], 0, []
     for m in _MX_FRAC_RE.finditer(text):
-        hits.append((m.start(), m.end(), ("frac", (m.group(1) or m.group(3)).strip(),
-                                           (m.group(2) or m.group(4)).strip())))
+        _num = m.group(1) or m.group(3) or m.group(5)
+        _den = m.group(2) or m.group(4) or m.group(6)
+        hits.append((m.start(), m.end(), ("frac", _num.strip().strip("()"),
+                                           _den.strip().strip("()"))))
+    for m in re.finditer(r"([A-Za-z]\^\([^()]{1,30}\)|[A-Za-z0-9]+)/√\(([^()]{1,40})\)", text):
+        if not any(m.start() < e and a < m.end() for a, e, _ in hits):
+            hits.append((m.start(), m.end(), ("frac", m.group(1), "√(" + m.group(2) + ")")))
+    for m in re.finditer(r"\\sqrt\{([^{}]+)\}|√\(([^()]{1,40})\)", text):
+        if not any(m.start() < e and a < m.end() for a, e, _ in hits):
+            hits.append((m.start(), m.end(), ("sqrt", (m.group(1) or m.group(2)).strip())))
+    for m in re.finditer(r"([A-Za-z0-9\)\]])\^\(([^()]{1,40})\)", text):
+        if not any(m.start() < e and a < m.end() for a, e, _ in hits):
+            hits.append((m.start(), m.end(), ("sup", m.group(1), m.group(2))))
     for rx, tag in ((_MX_SUP_RE, "sup"), (_MX_SUB_RE, "sub")):
         for m in rx.finditer(text):
             if not any(m.start() < e and s < m.end() for s, e, _ in hits):
@@ -40174,7 +40197,11 @@ def _mx_tw(text, f):
     return _MX_PROBE.textlength(text, font=f)
 
 def _mx_text_font(text, size):
-    return _mx_font("bn" if _MX_BN_RE.search(text) else "math", size)
+    if _MX_BN_RE.search(text):
+        return _mx_font("bn", size)
+    if any(c in text for c in "∫√Σ∏∂∞∈≤≥≠→"):
+        return _mx_font("symbol", size)
+    return _mx_font("math", size)
 
 def _mx_measure(seg, size):
     kind = seg[0]
@@ -40191,11 +40218,15 @@ def _mx_measure(seg, size):
         return _mx_tw(seg[1], f) + _mx_tw(_mx_pretty(seg[2]), fs), asc + desc, asc
     if kind == "frac":
         s = int(size * 0.82)
-        f = _mx_font("math", s)
+        f = _mx_text_font(seg[1] + seg[2], s)
         asc, desc = f.getmetrics()
         w = max(_mx_tw(_mx_pretty(seg[1]), f), _mx_tw(_mx_pretty(seg[2]), f)) + 22
         half = asc + desc + 8
         return w, half * 2, half + int(size * 0.34)
+    if kind == "sqrt":
+        f = _mx_font("symbol", size)
+        asc, desc = f.getmetrics()
+        return _mx_tw("√", f) + _mx_tw(_mx_pretty(seg[1]), f) + 14, asc + desc + 10, asc + 10
     if kind == "matrix":
         rows = seg[1]
         ncols = max(len(r) for r in rows)
@@ -40266,12 +40297,19 @@ def _mx_draw_seg(d, seg, x, baseline, size):
                font=fs, fill=_MX_INK, anchor="ls")
     elif kind == "frac":
         w, h, base = _mx_measure(seg, size)
-        f = _mx_font("math", int(size * 0.82))
+        f = _mx_text_font(seg[1] + seg[2], int(size * 0.82))
         axis = baseline - int(size * 0.34)
         d.line([(x + 4, axis), (x + w - 4, axis)], fill=_MX_INK, width=3)
         d.text((x + w / 2, axis - 8), _mx_pretty(seg[1]), font=f, fill=_MX_INK, anchor="ms")
         d.text((x + w / 2, axis + 8 + f.getmetrics()[0]), _mx_pretty(seg[2]),
                font=f, fill=_MX_INK, anchor="ms")
+    elif kind == "sqrt":
+        f = _mx_font("symbol", size)
+        d.text((x, baseline), "√", font=f, fill=_MX_INK, anchor="ls")
+        _sx = x + _mx_tw("√", f)
+        d.text((_sx + 6, baseline), _mx_pretty(seg[1]), font=f, fill=_MX_INK, anchor="ls")
+        _top = baseline - f.getmetrics()[0] - 4
+        d.line([(_sx, _top), (_sx + 6 + _mx_tw(_mx_pretty(seg[1]), f) + 6, _top)], fill=_MX_INK, width=3)
     elif kind == "matrix":
         w, h, base = _mx_measure(seg, size)
         _mx_draw_matrix(d, seg[1], seg[2], x, baseline - base, w, h, size)
@@ -40393,19 +40431,36 @@ async def _send_matrix_image(chat_id, i, total, question, opts):
         r = await send_photo_by_id(chat_id, fid, "")
         if r.get("ok"):
             _MX_FILE_ID_MEM[key] = fid
-            return True
+            return (r.get("result") or {}).get("message_id")
         _MX_FILE_ID_MEM.pop(key, None)  # stale file_id -> re-render once
     png = await asyncio.to_thread(_render_matrix_mcq_png, i, total, question, opts)
     r = await send_photo(chat_id, png, "")
     if not r.get("ok"):
-        return False
+        return None
     try:
         fid = r["result"]["photo"][-1]["file_id"]
         _MX_FILE_ID_MEM[key] = fid
         _spawn_task(d1_set(key, {"file_id": fid}, ttl=31536000))
     except Exception:
         pass
-    return True
+    return (r.get("result") or {}).get("message_id")
+
+_COMPLEX_MATH_RES = [
+    re.compile(r"∫|\\i?int\b"),                                  # integral
+    re.compile(r"\bdy/dx\b|\bd/dx\b|∂|\\partial|d\^2y/dx"),  # derivative
+    re.compile(r"\\lim|\blim\s*[_({]|Σ|∏|\\sum|\\prod"),     # limit/sum/product
+    re.compile(r"\\d?frac\{"),                                   # latex fraction
+    re.compile(r"\([^()]{1,40}\)/\([^()]{1,40}\)"),              # (a)/(b)
+    re.compile(r"[0-9A-Za-z]/\([^()]{1,40}\)"),                    # 1/(2a)
+    re.compile(r"√\(|\\sqrt\{|/√|√[^\s]{0,12}[²³^]"),          # root expression
+    re.compile(r"\^\(|\^-|e\^|\(sin|cos|tan|sec|cot\)\^|(sin|cos|tan|sec|cot)\^-1|⁻¹"),  # complex exponent/inverse
+    re.compile(r"(log|ln)[_\s]*[0-9A-Za-z]?\s*\([^)]*[/√^]"),    # log of complex
+    re.compile(r"(sin|cos|tan|sec|cot)[^\s]{0,16}[/√]"),           # trig with frac/root
+    re.compile(r"\\vec\{|\\hat\{|\\bar\{"),                 # vector notation
+]
+def _complex_math_found(text: str) -> bool:
+    t = text or ""
+    return any(rx.search(t) for rx in _COMPLEX_MATH_RES)
 
 async def _maybe_send_matrix_rich(chat_id, i: int, total: int, question: str, opts: list):
     q_blocks,q_found=_matrix_blocks_html(question)
@@ -40413,12 +40468,16 @@ async def _maybe_send_matrix_rich(chat_id, i: int, total: int, question: str, op
     for j,o in enumerate(opts):
         ob,of=_matrix_blocks_html(o,prefix=f"{chr(65+j)}. ")
         opt_blocks.append((ob,of)); opt_found=opt_found or of
-    if not q_found and not opt_found:
-        return False, False
+    q_complex = _complex_math_found(question)
+    opt_complex = any(_complex_math_found(o) for o in opts)
+    if not q_found and not opt_found and not q_complex and not opt_complex:
+        return False, False, None
+    opt_found = opt_found or opt_complex
     # Exact image first (Amir approved); automatic Unicode fallback below.
     try:
-        if await _send_matrix_image(chat_id, i, total, question, opts):
-            return True, opt_found
+        _img_msg_id = await _send_matrix_image(chat_id, i, total, question, opts)
+        if _img_msg_id:
+            return True, opt_found, _img_msg_id
         logger.warning(f"[MatrixImg] image send failed q{i+1}/{total}, Unicode fallback")
     except Exception as e:
         logger.warning(f"[MatrixImg] failed q{i+1}/{total}, Unicode fallback: {e}")
@@ -40429,7 +40488,13 @@ async def _maybe_send_matrix_rich(chat_id, i: int, total: int, question: str, op
         f"{chr(65+j)}. {_matrix_plain(o)}" for j,o in enumerate(opts))
     r=await send_rich_html_msg(chat_id,"".join(lines),
                                fallback_text=f"<pre>{_html_mod.escape(plain)}</pre>")
-    return bool(r.get("ok")), opt_found
+    return bool(r.get("ok")), opt_found, ((r.get("result") or {}).get("message_id") if r.get("ok") else None)
+
+try:
+    import quiz as _quiz_mod
+    _quiz_mod.MATRIX_SENDER = _maybe_send_matrix_rich
+except Exception:
+    pass
 
 async def handle_poll_again(cache_id: str, user: dict, chat_id: int, start_index: int = None, fresh: bool = False):
     try:
@@ -40439,13 +40504,20 @@ async def handle_poll_again(cache_id: str, user: dict, chat_id: int, start_index
         await notify_owner(f"⚠️ Poll Solve crashed (cache={cache_id[:8]}): {e}")
 
 async def _handle_poll_again_inner(cache_id: str, user: dict, chat_id: int, start_index: int = None, fresh: bool = False):
-    settings = await db_get_settings()
-    tag = settings.get("tag", "")
-    exp_footer = settings.get("exp_footer", "")
-    cache = await db_get_mcq_cache(cache_id)
+    _t0 = time.monotonic()
+    _loading_id = None
+    if fresh or start_index is None:
+        _lr = await send_msg(chat_id, "⏳ Poll Practice শুরু হচ্ছে…")
+        _loading_id = (_lr.get("result") or {}).get("message_id") if _lr.get("ok") else None
+        logger.info(f"[StartLatency] poll first-visible {(time.monotonic()-_t0)*1000:.0f}ms cache={cache_id[:8]}")
+    settings, cache = await asyncio.gather(db_get_settings(), db_get_mcq_cache(cache_id))
     if not cache:
-        await send_msg(chat_id, "❌ Cache পাওয়া যায়নি!")
+        if _loading_id:
+            await edit_msg(chat_id, _loading_id, "❌ Cache পাওয়া যায়নি!")
+        else:
+            await send_msg(chat_id, "❌ Cache পাওয়া যায়নি!")
         return
+    cache = dict(cache); cache["_loading_msg_id"] = _loading_id; cache["_start_t0"] = _t0; cache["_settings"] = settings
 
     uid = user.get("id")
     mcqs = cache["mcq_data"]
@@ -40482,15 +40554,16 @@ async def _handle_poll_again_inner(cache_id: str, user: dict, chat_id: int, star
 async def _poll_loop(cache_id: str, user: dict, chat_id: int, cache: dict, start_index: int, generation: int = 0):
     uid = user.get("id")
     DM_STOP_FLAGS[uid] = False
-    await dm_session_set(uid, {"cache_id": cache_id, "kind": "poll", "resume_index": start_index})
+    _spawn_task(dm_session_set(uid, {"cache_id": cache_id, "kind": "poll", "resume_index": start_index}))
     mcqs = cache["mcq_data"]
     topic = cache["topic"]
     total = len(mcqs)
-    _settings = await db_get_settings()
+    _settings = cache.get("_settings") or await db_get_settings()
     tag = _settings.get("tag", "")
     exp_footer = _settings.get("exp_footer", "")
 
     img_id = cache.get("image_file_id")
+    first_msg_id = cache.get("_loading_msg_id")
     if start_index > 0:
         pass  # resume: intro/step message na, direct porer numeric serial poll
     else:
@@ -40501,15 +40574,18 @@ async def _poll_loop(cache_id: str, user: dict, chat_id: int, cache: dict, start
             f"সেখান থেকেই \"▶️ আবার শুরু করুন\" বাটনে আবার শুরু করতে পারবে।\n\n"
             f"⏱️ Are you ready?"
         )
-        if img_id:
+        if first_msg_id:
+            await edit_msg(chat_id, first_msg_id, pre_caption)
+        elif img_id:
             r = await send_photo_by_id(chat_id, img_id, pre_caption, parse_mode="HTML")
-            if not r.get("ok"):
-                await send_msg(chat_id, pre_caption, parse_mode="HTML")
+            if r.get("ok"):
+                first_msg_id = (r.get("result") or {}).get("message_id")
+            else:
+                r = await send_msg(chat_id, pre_caption, parse_mode="HTML")
+                first_msg_id = (r.get("result") or {}).get("message_id") if r.get("ok") else None
         else:
-            await send_msg(chat_id, pre_caption)
-
-        await send_msg(chat_id, "3️⃣ 2️⃣ 1️⃣ 🚀 শুরু!")
-        await asyncio.sleep(1)
+            r = await send_msg(chat_id, pre_caption)
+            first_msg_id = (r.get("result") or {}).get("message_id") if r.get("ok") else None
 
     poll_fail_count = 0
     skipped_empty = 0
@@ -40541,12 +40617,16 @@ async def _poll_loop(cache_id: str, user: dict, chat_id: int, cache: dict, start
         exp = mcq.get("explanation", "")
         if exp_footer:
             exp = f"{exp}\n{exp_footer}"
-        _rich_ok, _opt_matrix = await _maybe_send_matrix_rich(chat_id, i, total, q_raw, opts)
+        _rich_ok, _opt_matrix, _matrix_msg_id = await _maybe_send_matrix_rich(chat_id, i, total, q_raw, opts)
         if _rich_ok:
             q_text = f"({i+1}/{total}) উপরের প্রশ্নের সঠিক উত্তর কোনটি?"
             if _opt_matrix:
                 opts = [chr(65 + j) for j in range(len(opts))]
-        poll_res = await send_poll(chat_id, q_text, opts, ans_idx, explanation=exp)
+        _reply_id = _matrix_msg_id if _rich_ok else first_msg_id
+        poll_res = await send_poll(chat_id, q_text, opts, ans_idx, explanation=exp,
+                                   reply_to_message_id=_reply_id)
+        if poll_res.get("ok") and not first_msg_id:
+            first_msg_id = (poll_res.get("result") or {}).get("message_id")
         if DM_POLL_GENERATION.get(uid, 0) != generation:
             return
         # Progress after EVERY poll for the explicit resume button only;
@@ -41069,9 +41149,18 @@ async def start_sequential_quiz(chat_id: int, uid: int, uname: str,
                                 cache_id: str, indices: list = None,
                                 mode: str = "quiz", title: str = "🎯 <b>Quiz শুরু হচ্ছে!</b>",
                                 fresh: bool = False):
-    cache = await db_get_mcq_cache(cache_id)
+    _t0 = time.monotonic()
+    _loading_id = None
+    if fresh:
+        _lr = await send_msg(chat_id, "⏳ Quiz Solve শুরু হচ্ছে…")
+        _loading_id = (_lr.get("result") or {}).get("message_id") if _lr.get("ok") else None
+        logger.info(f"[StartLatency] quiz first-visible {(time.monotonic()-_t0)*1000:.0f}ms cache={cache_id[:8]}")
+    cache, _settings_par = await asyncio.gather(db_get_mcq_cache(cache_id), db_get_settings())
     if not cache:
-        await send_msg(chat_id, "❌ Quiz পাওয়া যায়নি! Link টা সঠিক কিনা দেখো।")
+        if _loading_id:
+            await edit_msg(chat_id, _loading_id, "❌ Quiz পাওয়া যায়নি! Link টা সঠিক কিনা দেখো।")
+        else:
+            await send_msg(chat_id, "❌ Quiz পাওয়া যায়নি! Link টা সঠিক কিনা দেখো।")
         return
 
     all_mcqs = cache["mcq_data"]
@@ -41116,7 +41205,7 @@ async def start_sequential_quiz(chat_id: int, uid: int, uname: str,
         await send_msg(chat_id, "✅ এই ক্যাটেগরিতে কোনো প্রশ্ন নেই!")
         return
 
-    settings = await db_get_settings()
+    settings = _settings_par
     await qs_del(uid)
     await dm_session_set(uid, {"cache_id": cache_id, "kind": "quiz",
                                "resume_indices": indices})
@@ -41135,7 +41224,8 @@ async def start_sequential_quiz(chat_id: int, uid: int, uname: str,
         "channel_id": cache.get("channel_id", ""), "back_msg_id": source_msg_id(cache),
         "is_new_gen": bool(cache.get("is_new_gen")), "mode": mode,
         "image_file_id": cache.get("image_file_id"),
-        "start": time.time(), "poll_id": None, "answered": False, "timer_task": None
+        "start": time.time(), "poll_id": None, "answered": False, "timer_task": None,
+        "first_msg_id": _loading_id
     }
     await qs_set(uid, state)
 
@@ -41157,25 +41247,23 @@ async def start_sequential_quiz(chat_id: int, uid: int, uname: str,
         f"প্রস্তুত থাকো!"
     )
     img_id = cache.get("image_file_id")
-    if img_id:
+    _first_id = _loading_id
+    if _first_id:
+        await edit_msg(chat_id, _first_id, pre_caption)
+    elif img_id:
         r = await send_photo_by_id(chat_id, img_id, pre_caption, parse_mode="HTML")
-        if not r.get("ok"):
-            await send_msg(chat_id, pre_caption, parse_mode="HTML")
+        if r.get("ok"):
+            _first_id = (r.get("result") or {}).get("message_id")
+        else:
+            r = await send_msg(chat_id, pre_caption, parse_mode="HTML")
+            _first_id = (r.get("result") or {}).get("message_id") if r.get("ok") else None
     else:
-        await send_msg(chat_id, pre_caption, parse_mode="HTML")
-
-    await send_msg(chat_id, "3️⃣")
-    await asyncio.sleep(0.5)
-    await send_msg(chat_id, "2️⃣")
-    await asyncio.sleep(0.5)
-    r_go = await send_msg(chat_id, "1️⃣ 🚀")
-    go_msg_id = r_go.get("result", {}).get("message_id") if r_go.get("ok") else None
-    if go_msg_id:
-        st_now = await qs_get(uid)
-        if st_now:
-            st_now["first_msg_id"] = go_msg_id
-            await qs_set(uid, st_now)
-    await asyncio.sleep(0.5)
+        r = await send_msg(chat_id, pre_caption, parse_mode="HTML")
+        _first_id = (r.get("result") or {}).get("message_id") if r.get("ok") else None
+    st_now = await qs_get(uid)
+    if st_now:
+        st_now["first_msg_id"] = _first_id
+        await qs_set(uid, st_now)
     await _send_quiz_question(uid)
 
 async def _send_quiz_question(uid: int):
@@ -41227,7 +41315,7 @@ async def _send_quiz_question_inner(uid: int):
     if st["exp_footer"]:
         exp = f"{exp}\n{st['exp_footer']}"
 
-    _rich_ok, _opt_matrix = await _maybe_send_matrix_rich(st["chat_id"], _orig_i, total, q_raw, opts)
+    _rich_ok, _opt_matrix, _matrix_msg_id = await _maybe_send_matrix_rich(st["chat_id"], _orig_i, total, q_raw, opts)
     if _rich_ok:
         q_text = f"({_orig_i+1}/{total}) উপরের প্রশ্নের সঠিক উত্তর কোনটি?"
         if _opt_matrix:
@@ -41235,8 +41323,10 @@ async def _send_quiz_question_inner(uid: int):
     poll_r = await send_poll(
         st["chat_id"], q_text[:300], [o[:100] for o in opts], ans_idx,
         explanation=exp[:199], is_anonymous=False, open_period=QUIZ_Q_SEC + 5,
-        reply_to_message_id=st.get("first_msg_id")
+        reply_to_message_id=(_matrix_msg_id if _rich_ok else st.get("first_msg_id"))
     )
+    if poll_r.get("ok") and not st.get("first_msg_id"):
+        st["first_msg_id"] = (poll_r.get("result") or {}).get("message_id")
 
     if not poll_r.get("ok"):
         logger.error(f"[QuizSolve] sendPoll failed q{i+1}/{total}: {poll_r.get('description') or poll_r.get('error')}")
@@ -41503,7 +41593,7 @@ async def handle_quiz_solve(msg: dict, cache_id: str):
     chat_id = msg["chat"]["id"]
     uid = msg["from"]["id"]
     uname = msg["from"].get("username") or msg["from"].get("first_name", "User")
-    await db_track_user(uid, uname)
+    _spawn_task(db_track_user(uid, uname))
     await start_sequential_quiz(chat_id, uid, uname, cache_id, fresh=True)
 
 async def handle_quiz_same(cache_id: str, user: dict, chat_id: int):
