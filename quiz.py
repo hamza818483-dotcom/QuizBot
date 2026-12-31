@@ -42,6 +42,7 @@ async def _ensure_quiz_preview_table():
 # D1 QUIZ SESSION STATE (in-memory for active D1 quiz play)
 # Separate from legacy QUIZ_STATE (image/csv poll quiz) in app.py
 # ============================================================
+MATRIX_SENDER = None  # set by app.py: async (chat,i,total,q,opts)->(ok,opt_matrix,msg_id)
 QUIZ_SESSIONS = {}  # uid -> quiz session dict
 QUIZ_TIMERS = {}    # uid -> asyncio.Task
 
@@ -399,6 +400,12 @@ async def start_d1_quiz(chat_id: int, quiz_id: str, user: dict, mistake_qs=None,
     """Start a quiz from D1 database"""
     uid = user["id"]
     uname = user.get("first_name", "Student")
+    _t0 = time.monotonic()
+    _loading_id = None
+    if fresh and not mistake_qs:
+        _lr = await send_msg(chat_id, "⏳ Quiz Solve শুরু হচ্ছে…")
+        _loading_id = (_lr.get("result") or {}).get("message_id") if _lr.get("ok") else None
+        logger.info(f"[StartLatency] d1quiz first-visible {(time.monotonic()-_t0)*1000:.0f}ms quiz={str(quiz_id)[:8]}")
 
     # Amir 2027-01-01: fresh link start ignores old DM progress (Q1);
     # only explicit resume button continues where it stopped.
@@ -418,7 +425,8 @@ async def start_d1_quiz(chat_id: int, quiz_id: str, user: dict, mistake_qs=None,
             _live["_advancing"] = None
             _live["chat_id"] = chat_id
             QUIZ_SESSIONS[uid] = _live
-            await send_msg(chat_id, f"▶️ যেখানে থেমেছিলে সেখান থেকেই চলবে — {_live['cur'] + 1}/{_live['tot']} নম্বর প্রশ্ন থেকে।")
+            _rr = await send_msg(chat_id, f"▶️ যেখানে থেমেছিলে সেখান থেকেই চলবে — {_live['cur'] + 1}/{_live['tot']} নম্বর প্রশ্ন থেকে।")
+            _live["first_msg_id"] = (_rr.get("result") or {}).get("message_id") if _rr.get("ok") else None
             await send_quiz_question(chat_id, _live, force=True)
             return
         # No live session (bot restarted / stopped long ago): persisted
@@ -456,7 +464,8 @@ async def start_d1_quiz(chat_id: int, quiz_id: str, user: dict, mistake_qs=None,
                             "is_mistake": False,
                         }
                         QUIZ_SESSIONS[uid] = _session
-                        await send_msg(chat_id, f"▶️ যেখানে থেমেছিলে সেখান থেকেই চলবে — {_cur + 1}/{_tot} নম্বর প্রশ্ন থেকে।")
+                        _rr = await send_msg(chat_id, f"▶️ যেখানে থেমেছিলে সেখান থেকেই চলবে — {_cur + 1}/{_tot} নম্বর প্রশ্ন থেকে।")
+                        _session["first_msg_id"] = (_rr.get("result") or {}).get("message_id") if _rr.get("ok") else None
                         await send_quiz_question(chat_id, _session, force=True)
                         return
 
@@ -557,7 +566,7 @@ async def start_d1_quiz(chat_id: int, quiz_id: str, user: dict, mistake_qs=None,
             intro += f"❌ Wrong Questions: {len(questions)}\n"
         else:
             intro += f"❌ Wrong+Skip: {len(questions)}\n"
-        intro += "🔄 Practice\n\nএখনই কুইজ আসবে, আপনি প্রস্তুত তো? 😎"
+        intro += "🔄 Practice"
         r_first = await send_msg(chat_id, intro)
     else:
         await _ensure_quiz_preview_table()
@@ -572,7 +581,10 @@ async def start_d1_quiz(chat_id: int, quiz_id: str, user: dict, mistake_qs=None,
             f"{_SEP}\n"
             f"📊 Questions: {session['tot']}"
         )
-        if preview and preview[0].get("file_id"):
+        if _loading_id:
+            await edit_msg(chat_id, _loading_id, info_text)
+            r_first = {"ok": True, "result": {"message_id": _loading_id}}
+        elif preview and preview[0].get("file_id"):
             r_first = await send_photo_by_id(chat_id, preview[0]["file_id"], info_text)
         else:
             r_first = await send_msg(chat_id, info_text)
@@ -585,10 +597,6 @@ async def start_d1_quiz(chat_id: int, quiz_id: str, user: dict, mistake_qs=None,
         session["first_msg_id"] = r_first.get("result", {}).get("message_id")
         QUIZ_SESSIONS[uid] = session
 
-    for cd in ["3...", "2...", "1..."]:
-        await asyncio.sleep(0.7)
-        await send_msg(chat_id, cd)
-    await asyncio.sleep(1)
     await send_quiz_question(chat_id, session)
 
 
@@ -782,21 +790,28 @@ async def send_quiz_question(chat_id: int, session: dict, force: bool = False):
         exp = f"{exp}\n{session['exp']}"
     exp = exp[:200]
 
-    opts = q.get("options", [])
-    ans_idx = q.get("answer_index", 0)
-    if len(opts) > 4:
-        # keep correct answer in range — swap it into slot 4 (index 3) before trimming
-        if ans_idx >= 4:
-            opts = opts[:3] + [opts[ans_idx]]
-            ans_idx = 3
-        else:
-            opts = opts[:4]
+    opts = list(q.get("options", []))[:5]
+    ans_idx = min(q.get("answer_index", 0), len(opts) - 1) if opts else 0
+    _matrix_msg_id = None
+    if MATRIX_SENDER:
+        try:
+            _rich_ok, _opt_matrix, _matrix_msg_id = await MATRIX_SENDER(
+                chat_id, session["cur"], session["tot"], q.get("question", ""), opts)
+            if _rich_ok:
+                q_text = f"({session['cur'] + 1}/{session['tot']}) উপরের প্রশ্নের সঠিক উত্তর কোনটি?"
+                if _opt_matrix:
+                    opts = [chr(65 + j) for j in range(len(opts))]
+            else:
+                _matrix_msg_id = None
+        except Exception as _me:
+            logger.warning(f"[Quiz] matrix sender failed: {_me}")
+            _matrix_msg_id = None
 
     try:
         poll_r = await send_poll(
             chat_id, q_text, [o[:100] for o in opts], ans_idx,
             explanation=exp, is_anonymous=False, open_period=session["timer"] + 5,
-            reply_to_message_id=session.get("first_msg_id")
+            reply_to_message_id=(_matrix_msg_id or session.get("first_msg_id"))
         )
     except Exception as e:
         # sendPoll ke exception dhoreche (network blip etc) - guard clear kore
