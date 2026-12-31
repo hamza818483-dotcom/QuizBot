@@ -409,3 +409,42 @@ async def list_group_topics(invite):
         "topic_count": len(topics),
         "topics": topics,
     }
+
+
+async def create_group_topic(invite, title):
+    """Invite + title -> forum topic create (userbot), existing thakle setai."""
+    title = str(title or "").strip()[:128]
+    if not title:
+        raise TgStorageError("Topic title lagbe.", status=400)
+    existing = await list_group_topics(invite)
+    for t in existing.get("topics", []):
+        if t.get("title") == title and not t.get("closed"):
+            return {"ok": True, "chat_id": existing["chat_id"], "topic": t, "created": False}
+    import re as _re
+    s = str(invite or "").strip()
+    m = _re.search(r"(?:t\.me/\+|joinchat/)([A-Za-z0-9_-]+)", s)
+    hash_ = m.group(1) if m else s.lstrip("+")
+    from telethon.tl.functions.messages import CheckChatInviteRequest, CreateForumTopicRequest
+    from telethon.tl.types import ChatInviteAlready
+    import random as _random
+    client = await get_client()
+    info = await _with_flood_retry(lambda: client(CheckChatInviteRequest(hash_)), "invite check")
+    if not isinstance(info, ChatInviteAlready):
+        raise TgStorageError("Userbot group-e member na.", status=403)
+    entity = await client.get_entity(info.chat)
+    upd = await _with_flood_retry(lambda: client(CreateForumTopicRequest(
+        peer=entity, title=title, random_id=_random.randint(1, 2**62))), "create forum topic")
+    topic_id = None
+    for u in getattr(upd, "updates", []) or []:
+        msg = getattr(u, "message", None)
+        if msg is not None and getattr(msg, "id", None):
+            topic_id = msg.id
+            break
+    if topic_id is None:
+        after = await list_group_topics(invite)
+        for t in after.get("topics", []):
+            if t.get("title") == title:
+                topic_id = t["id"]; break
+    return {"ok": True, "chat_id": existing["chat_id"],
+            "topic": {"id": topic_id, "title": title, "closed": False, "pinned": False},
+            "created": True}
