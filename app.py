@@ -2396,6 +2396,40 @@ def _auto_csv_authorized(request: Request) -> bool:
     given = request.headers.get("x-api-secret", "") or request.headers.get("x-queue-key", "")
     return bool(key) and _hmac.compare_digest(given, key)
 
+@app.post("/api/matrix-latex-test")
+async def matrix_latex_test(request: Request):
+    """Owner-only controlled test (Amir 2027-01-01): one labeled rich
+    message with LaTeX matrix variants to OWNER_ID DM, so phone rendering
+    can be screenshot-verified. Auth: same x-api-secret as auto-csv."""
+    if not _auto_csv_authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=403)
+    html = (
+        "<p><b>🧪 Matrix LaTeX TEST — konta render hoy screenshot dao</b></p>"
+        "<p>1) inline simple: <tg-math>x^2 + y^2</tg-math></p>"
+        r"<p>2) inline bmatrix: <tg-math>\begin{bmatrix} 1 & 2 \\ 4 & -3 \end{bmatrix}</tg-math></p>"
+        r"<p>3) block bmatrix:</p><tg-math-block>\begin{bmatrix} 1 & 2 \\ 4 & -3 \end{bmatrix}</tg-math-block>"
+        r"<p>4) block pmatrix:</p><tg-math-block>\begin{pmatrix} 1 & 2 \\ 4 & -3 \end{pmatrix}</tg-math-block>"
+        r"<p>5) block vmatrix (determinant):</p><tg-math-block>\begin{vmatrix} a & -b \\ c & d \end{vmatrix}</tg-math-block>"
+        r"<p>6) block array:</p><tg-math-block>\left[\begin{array}{cc} 1 & 2 \\ 4 & -3 \end{array}\right]</tg-math-block>"
+        r"<p>7) inline frac+bmatrix: <tg-math>\frac{1}{ad-bc}\begin{bmatrix} d & -b \\ -c & a \end{bmatrix}</tg-math></p>"
+    )
+    r1 = await tg_post("sendRichMessage", {"chat_id": OWNER_ID, "rich_message": {"html": html}})
+    md = (
+        "**🧪 Matrix LaTeX TEST 2 (markdown field)**\n\n"
+        "8) markdown block bmatrix:\n\n"
+        r"$$\begin{bmatrix} 1 & 2 \\ 4 & -3 \end{bmatrix}$$" "\n\n"
+        "9) markdown inline: "
+        r"$\begin{bmatrix} 1 & 2 \\ 4 & -3 \end{bmatrix}$"
+    )
+    r2 = await tg_post("sendRichMessage", {"chat_id": OWNER_ID, "rich_message": {"markdown": md}})
+    def _summ(r):
+        res = r.get("result") or {}
+        blocks = ((res.get("rich_message") or {}).get("blocks")) or []
+        return {"ok": bool(r.get("ok")), "message_id": res.get("message_id"),
+                "error": r.get("description"),
+                "blocks": [{"type": b.get("type"), "expression": b.get("expression")} for b in blocks]}
+    return JSONResponse({"html_test": _summ(r1), "markdown_test": _summ(r2)})
+
 @app.get("/api/auto-csv/list")
 async def auto_csv_list(request: Request, limit: int = 100):
     if not _auto_csv_authorized(request):
