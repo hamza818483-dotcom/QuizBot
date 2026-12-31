@@ -351,3 +351,61 @@ async def stream(chat_id, message_id, offset=0, limit=None):
             logger.warning("[TG-Storage] file reference expired mid-stream — refetch + resume")
             document, _size = await _get_document(chat_id, message_id, force_fresh=True)
             continue
+
+
+async def list_group_topics(invite):
+    """Invite link/hash -> group info + forum topic list (userbot).
+    Member na thakle invite diye join kore (owner-er nijer account)."""
+    import re as _re
+    s = str(invite or "").strip()
+    m = _re.search(r"(?:t\.me/\+|joinchat/)([A-Za-z0-9_-]+)", s)
+    hash_ = m.group(1) if m else s.lstrip("+")
+    if not _re.fullmatch(r"[A-Za-z0-9_-]{8,64}", hash_ or ""):
+        raise TgStorageError("Invite link/hash thik nai.", status=400)
+    from telethon.tl.functions.messages import (
+        CheckChatInviteRequest, ImportChatInviteRequest, GetForumTopicsRequest)
+    from telethon.tl.types import ChatInviteAlready, ForumTopic, ForumTopicDeleted
+    client = await get_client()
+    info = await _with_flood_retry(
+        lambda: client(CheckChatInviteRequest(hash_)), "invite check")
+    joined_now = False
+    if isinstance(info, ChatInviteAlready):
+        chat = info.chat
+    else:
+        title = getattr(info, "title", None)
+        upd = await _with_flood_retry(
+            lambda: client(ImportChatInviteRequest(hash_)), "invite join")
+        joined_now = True
+        chats = getattr(upd, "chats", []) or []
+        chat = chats[0] if chats else None
+        if chat is None:
+            raise TgStorageError(f"Join holo kintu chat paowa gelo na ({title}).")
+    entity = await client.get_entity(chat)
+    topics = []
+    offset_date = 0
+    offset_id = 0
+    offset_topic = 0
+    for _ in range(20):
+        res = await _with_flood_retry(lambda: client(GetForumTopicsRequest(
+            peer=entity, offset_date=offset_date, offset_id=offset_id,
+            offset_topic=offset_topic, limit=100)), "forum topics")
+        batch = [t for t in (res.topics or []) if isinstance(t, ForumTopic)]
+        for t in batch:
+            topics.append({"id": t.id, "title": t.title,
+                           "closed": bool(getattr(t, "closed", False)),
+                           "pinned": bool(getattr(t, "pinned", False))})
+        if len(res.topics or []) < 100 or not batch:
+            break
+        last = batch[-1]
+        offset_topic = last.id
+        offset_id = getattr(last, "top_message", 0) or 0
+    return {
+        "ok": True,
+        "chat_id": int("-100" + str(entity.id)) if getattr(entity, "megagroup", False) or getattr(entity, "broadcast", False) else -int(entity.id),
+        "title": getattr(entity, "title", None),
+        "username": getattr(entity, "username", None),
+        "forum": bool(getattr(entity, "forum", False)),
+        "joined_now": joined_now,
+        "topic_count": len(topics),
+        "topics": topics,
+    }
