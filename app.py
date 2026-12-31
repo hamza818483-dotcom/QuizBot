@@ -130,7 +130,7 @@ from core import (
     BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, OWNER_ID, RELAY_GROUP_CHAT_ID,
     CF_WORKER_URL, CF_WORKER_URL_2, HF_SPACE_URL, RENDER_URL, D1_TOKEN, TG_API, GH_PAGES_EXAM_URL, GH_PAGES_QUICK_URL, _tg_mode, _running_on, IS_RENDER, RAM_LIMIT_MB, _malloc_trim,
     d1_set, d1_get, d1_del, d1_query, d1_select, d1_run,
-    tg_post, send_msg, send_rich_msg, edit_rich_msg, edit_msg, edit_msg_caption, send_photo, send_photo_by_id,
+    tg_post, send_msg, send_rich_msg, send_rich_html_msg, edit_rich_msg, edit_msg, edit_msg_caption, send_photo, send_photo_by_id,
     send_document, send_media_group, send_poll, notify_owner, notify_owner_edit, clear_owner_job, download_tg_file,
     download_large_file_to_disk,
     compress_pdf_to_target,
@@ -39870,6 +39870,76 @@ def _poll_end_kb(cache_id: str, cache: dict) -> dict:
         kb["inline_keyboard"].append([{"text": "↩️ Back to Source", "url": back_url}])
     return kb
 
+
+# ============================================================
+# MATRIX RICH VIEW (Amir 2026-12-31): native Telegram poll question/options
+# cannot render LaTeX/matrix structure (only custom-emoji entities allowed,
+# poll cannot go inside a rich message). So for MCQs whose question/options
+# contain bracket-matrix notation [[a,b],[c,d]] / [1 2 3], first send a
+# Rich Message (sendRichMessage, <tg-math> LaTeX bmatrix = exact structure),
+# then the normal poll right below it. Non-matrix MCQs are untouched.
+# ============================================================
+_MATRIX_NESTED_RE = re.compile(r"\[\s*(\[[^\[\]]*\](?:\s*,\s*\[[^\[\]]*\])*)\s*\]")
+_MATRIX_ROWVEC_RE = re.compile(r"\[(-?[0-9A-Za-z]+(?:\s+-?[0-9A-Za-z]+)+)\]")
+
+def _matrix_cell_latex(c: str) -> str:
+    return c.strip().replace("−", "-").replace("×", r"\times ")
+
+def _bmatrix_html(rows) -> str:
+    body = r" \\ ".join(" &amp; ".join(_html_mod.escape(_matrix_cell_latex(c)) for c in row) for row in rows)
+    return "<tg-math>" + r"\begin{bmatrix}" + body + r"\end{bmatrix}" + "</tg-math>"
+
+def _matrix_text_to_rich_html(text: str):
+    """Bracket-matrix notation -> <tg-math> bmatrix. Returns (html, found)."""
+    if not text:
+        return "", False
+    found = False
+    parts = []
+    last = 0
+    # nested [[..],[..]] first
+    spans = []
+    for m in _MATRIX_NESTED_RE.finditer(text):
+        rows = [row.split(",") for row in re.findall(r"\[([^\[\]]*)\]", m.group(1))]
+        if rows:
+            spans.append((m.start(), m.end(), _bmatrix_html(rows)))
+    for m in _MATRIX_ROWVEC_RE.finditer(text):
+        cells = m.group(1).split()
+        if len(cells) >= 2 and not any(m.start() < e and s < m.end() for s, e, _ in spans):
+            spans.append((m.start(), m.end(), _bmatrix_html([cells])))
+    spans.sort()
+    if not spans:
+        return _html_mod.escape(text), False
+    for start, end, html_part in spans:
+        parts.append(_html_mod.escape(text[last:start]))
+        parts.append(html_part)
+        last = end
+        found = True
+    parts.append(_html_mod.escape(text[last:]))
+    return "".join(parts), found
+
+async def _maybe_send_matrix_rich(chat_id, i: int, total: int, question: str, opts: list):
+    """
+    If question/options contain matrix notation, send the exact-structure
+    Rich Message first. Returns (sent_ok, options_are_matrix).
+    """
+    q_html, q_found = _matrix_text_to_rich_html(question)
+    opt_htmls = []
+    opt_found = False
+    for o in opts:
+        oh, of = _matrix_text_to_rich_html(o)
+        opt_htmls.append(oh)
+        opt_found = opt_found or of
+    if not q_found and not opt_found:
+        return False, False
+    lines = [f"<p><b>প্রশ্ন ({i+1}/{total})</b></p>", f"<p>{q_html}</p>"]
+    for j, oh in enumerate(opt_htmls):
+        lines.append(f"<p><b>{chr(65+j)}.</b> {oh}</p>")
+    plain = f"প্রশ্ন ({i+1}/{total})\n{question}\n" + "\n".join(
+        f"{chr(65+j)}. {o}" for j, o in enumerate(opts))
+    r = await send_rich_html_msg(chat_id, "".join(lines),
+                                 fallback_text=_html_mod.escape(plain))
+    return bool(r.get("ok")), opt_found
+
 async def handle_poll_again(cache_id: str, user: dict, chat_id: int, start_index: int = None):
     try:
         await _handle_poll_again_inner(cache_id, user, chat_id, start_index=start_index)
@@ -39971,6 +40041,11 @@ async def _poll_loop(cache_id: str, user: dict, chat_id: int, cache: dict, start
         exp = mcq.get("explanation", "")
         if exp_footer:
             exp = f"{exp}\n{exp_footer}"
+        _rich_ok, _opt_matrix = await _maybe_send_matrix_rich(chat_id, i, total, q_raw, opts)
+        if _rich_ok:
+            q_text = f"({i+1}/{total}) উপরের প্রশ্নের সঠিক উত্তর কোনটি?"
+            if _opt_matrix:
+                opts = [chr(65 + j) for j in range(len(opts))]
         poll_res = await send_poll(chat_id, q_text, opts, ans_idx, explanation=exp)
         # Progress after EVERY poll (not only on /stop): leaving without
         # stopping, bot restart, or re-clicking the link resumes at i+1.
@@ -40636,6 +40711,11 @@ async def _send_quiz_question_inner(uid: int):
     if st["exp_footer"]:
         exp = f"{exp}\n{st['exp_footer']}"
 
+    _rich_ok, _opt_matrix = await _maybe_send_matrix_rich(st["chat_id"], i, total, q_raw, opts)
+    if _rich_ok:
+        q_text = f"({i+1}/{total}) উপরের প্রশ্নের সঠিক উত্তর কোনটি?"
+        if _opt_matrix:
+            opts = [chr(65 + j) for j in range(len(opts))]
     poll_r = await send_poll(
         st["chat_id"], q_text[:300], [o[:100] for o in opts], ans_idx,
         explanation=exp[:199], is_anonymous=False, open_period=QUIZ_Q_SEC + 5,
