@@ -7,6 +7,12 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Rapid successive pushes raced each other force-pushing to HF (2026-12-31
+# run failed). Serialize sync runs; never cancel one mid-push.
+concurrency:
+  group: sync-to-hf
+  cancel-in-progress: false
+
 jobs:
   sync-to-hf:
     runs-on: ubuntu-latest
