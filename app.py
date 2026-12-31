@@ -135,7 +135,7 @@ from core import (
     download_large_file_to_disk,
     compress_pdf_to_target,
     db_get_settings, db_save_settings, db_save_settings_field, db_is_owner_or_admin, db_track_user, db_save_session,
-    db_save_mcq_cache, db_save_mcq_cache_deduped, db_update_cache, db_get_mcq_cache,
+    db_save_mcq_cache, db_save_mcq_cache_deduped as _db_save_mcq_cache_deduped_orig, db_update_cache, db_get_mcq_cache,
     db_get_new_gen_count, db_increment_gen_count, db_save_leaderboard,
     db_get_channels, db_save_channel, db_delete_channel, db_rename_channel, db_save_last_quiz, db_get_last_quiz,
     db_save_csv_job, db_update_csv_job_progress, db_finish_csv_job, db_get_incomplete_csv_jobs,
@@ -40072,6 +40072,8 @@ _MX_SUP_RE = re.compile(r"([A-Za-z0-9\)\]])\^\{?(-?[0-9A-Za-z]+)\}?")
 _MX_SUB_RE = re.compile(r"([A-Za-z0-9\)\]])_(\{?[0-9A-Za-z]+\}?)")
 _MX_FONT_CACHE = {}
 _MX_FILE_ID_MEM = {}
+_MX_PNG_MEM = {}  # bounded prewarm cache: key -> png bytes (no DB/R2 storage)
+_MX_PNG_MEM_MAX = 200
 
 def _mx_font(kind, size):
     key = (kind, size)
@@ -40433,7 +40435,9 @@ async def _send_matrix_image(chat_id, i, total, question, opts):
             _MX_FILE_ID_MEM[key] = fid
             return (r.get("result") or {}).get("message_id")
         _MX_FILE_ID_MEM.pop(key, None)  # stale file_id -> re-render once
-    png = await asyncio.to_thread(_render_matrix_mcq_png, i, total, question, opts)
+    png = _MX_PNG_MEM.pop(key, None)
+    if png is None:
+        png = await asyncio.to_thread(_render_matrix_mcq_png, i, total, question, opts)
     r = await send_photo(chat_id, png, "")
     if not r.get("ok"):
         return None
@@ -40461,6 +40465,52 @@ _COMPLEX_MATH_RES = [
 def _complex_math_found(text: str) -> bool:
     t = text or ""
     return any(rx.search(t) for rx in _COMPLEX_MATH_RES)
+
+_MX_PREWARM_SEM = None
+async def _prewarm_exact_images(mcqs: list):
+    """Website/LMS send-er somoy background-e serial pre-render (bounded).
+    PNG bytes sudhu RAM cache-e (max 200, ~7MB), Supabase/R2-te kichu na.
+    Student click-e render skip, upload/file_id cache hit."""
+    global _MX_PREWARM_SEM
+    if _MX_PREWARM_SEM is None:
+        _MX_PREWARM_SEM = asyncio.Semaphore(1)
+    async with _MX_PREWARM_SEM:
+        total = len(mcqs or [])
+        done = 0
+        for i, mcq in enumerate(mcqs or []):
+            if done >= 60:
+                break
+            q = (mcq.get("question") or "").strip()
+            opts = [(o or "").strip() or f"Option {j+1}" for j, o in enumerate(mcq.get("options") or [])][:5]
+            if not q or len(opts) < 2:
+                continue
+            if not (_matrix_spans(q) or any(_matrix_spans(o) for o in opts)
+                    or _complex_math_found(q) or any(_complex_math_found(o) for o in opts)):
+                continue
+            payload = json.dumps([_MX_RENDER_VERSION, i, total, q, opts],
+                                 ensure_ascii=False, separators=(",", ":"))
+            key = "mximg_" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            if key in _MX_PNG_MEM or key in _MX_FILE_ID_MEM:
+                continue
+            try:
+                _t = time.monotonic()
+                png = await asyncio.to_thread(_render_matrix_mcq_png, i, total, q, opts)
+                if len(_MX_PNG_MEM) >= _MX_PNG_MEM_MAX:
+                    _MX_PNG_MEM.pop(next(iter(_MX_PNG_MEM)), None)
+                _MX_PNG_MEM[key] = png
+                done += 1
+                logger.info(f"[Prewarm] exact image q{i+1}/{total} {(time.monotonic()-_t)*1000:.0f}ms {len(png)//1024}KB cache={len(_MX_PNG_MEM)}")
+            except Exception as e:
+                logger.warning(f"[Prewarm] failed q{i+1}: {e}")
+            await asyncio.sleep(0.05)
+
+async def db_save_mcq_cache_deduped(topic, mcqs, channel_id=None):
+    cache_id, reused = await _db_save_mcq_cache_deduped_orig(topic, mcqs, channel_id=channel_id)
+    try:
+        _spawn_task(_prewarm_exact_images(mcqs))
+    except Exception:
+        pass
+    return cache_id, reused
 
 async def _maybe_send_matrix_rich(chat_id, i: int, total: int, question: str, opts: list):
     q_blocks,q_found=_matrix_blocks_html(question)
