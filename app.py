@@ -45752,6 +45752,24 @@ async def tg_storage_health():
     return result
 
 
+@app.post("/api/tg-storage/topics")
+async def tg_storage_topics(request: Request):
+    """{invite} + x-api-secret -> group-er forum topic list (userbot)."""
+    if not _auto_csv_authorized(request):
+        return _tg_storage_error("Unauthorized", 403)
+    try:
+        data = await request.json()
+    except Exception:
+        return _tg_storage_error("JSON body lagbe: {invite}", 400)
+    try:
+        return await _tg_storage.list_group_topics(data.get("invite") or data.get("link") or "")
+    except _tg_storage.TgStorageError as e:
+        return _tg_storage_error(str(e), e.status)
+    except Exception as e:
+        logger.error(f"[TG-Storage] topics fail: {e}", exc_info=True)
+        return _tg_storage_error(f"Topics fail: {type(e).__name__}: {e}", 502)
+
+
 @app.post("/api/tg-storage/upload")
 async def tg_storage_upload(request: Request, file: UploadFile = File(...),
                             chat_id: str = Form(...), title: str = Form(""),
