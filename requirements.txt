@@ -34,3 +34,4 @@ telegramify-markdown
 PyMuPDF
 yt-dlp
 ocrmypdf
+matplotlib
