@@ -2398,37 +2398,32 @@ def _auto_csv_authorized(request: Request) -> bool:
 
 @app.post("/api/matrix-latex-test")
 async def matrix_latex_test(request: Request):
-    """Owner-only controlled test (Amir 2027-01-01): one labeled rich
-    message with LaTeX matrix variants to OWNER_ID DM, so phone rendering
-    can be screenshot-verified. Auth: same x-api-secret as auto-csv."""
+    """Owner-only controlled test round 2 (Amir 2027-01-01): round 1 proved
+    only simple inline math renders; bmatrix/pmatrix/vmatrix/array blank.
+    One labeled rich message with remaining plausible matrix constructs to
+    OWNER_ID DM for screenshot proof. Auth: same x-api-secret as auto-csv."""
     if not _auto_csv_authorized(request):
         return JSONResponse({"error": "unauthorized"}, status_code=403)
     html = (
-        "<p><b>🧪 Matrix LaTeX TEST — konta render hoy screenshot dao</b></p>"
-        "<p>1) inline simple: <tg-math>x^2 + y^2</tg-math></p>"
-        r"<p>2) inline bmatrix: <tg-math>\begin{bmatrix} 1 & 2 \\ 4 & -3 \end{bmatrix}</tg-math></p>"
-        r"<p>3) block bmatrix:</p><tg-math-block>\begin{bmatrix} 1 & 2 \\ 4 & -3 \end{bmatrix}</tg-math-block>"
-        r"<p>4) block pmatrix:</p><tg-math-block>\begin{pmatrix} 1 & 2 \\ 4 & -3 \end{pmatrix}</tg-math-block>"
-        r"<p>5) block vmatrix (determinant):</p><tg-math-block>\begin{vmatrix} a & -b \\ c & d \end{vmatrix}</tg-math-block>"
-        r"<p>6) block array:</p><tg-math-block>\left[\begin{array}{cc} 1 & 2 \\ 4 & -3 \end{array}\right]</tg-math-block>"
-        r"<p>7) inline frac+bmatrix: <tg-math>\frac{1}{ad-bc}\begin{bmatrix} d & -b \\ -c & a \end{bmatrix}</tg-math></p>"
+        "<p><b>🧪 Matrix LaTeX TEST 2 — konta render hoy screenshot dao</b></p>"
+        r"<p>10) block matrix env:</p><tg-math-block>\begin{matrix} 1 & 2 \\ 4 & -3 \end{matrix}</tg-math-block>"
+        r"<p>11) block left[ matrix right]:</p><tg-math-block>\left[\begin{matrix} 1 & 2 \\ 4 & -3 \end{matrix}\right]</tg-math-block>"
+        r"<p>12) block left( matrix right):</p><tg-math-block>\left(\begin{matrix} 1 & 2 \\ 4 & -3 \end{matrix}\right)</tg-math-block>"
+        r"<p>13) block left| matrix right| determinant:</p><tg-math-block>\left|\begin{matrix} a & -b \\ c & d \end{matrix}\right|</tg-math-block>"
+        r"<p>14) inline smallmatrix: <tg-math>\left[\begin{smallmatrix} 1 & 2 \\ 4 & -3 \end{smallmatrix}\right]</tg-math></p>"
+        r"<p>15) block cases:</p><tg-math-block>\begin{cases} 1 & 2 \\ 4 & -3 \end{cases}</tg-math-block>"
+        r"<p>16) block aligned:</p><tg-math-block>\begin{aligned} 1 & 2 \\ 4 & -3 \end{aligned}</tg-math-block>"
+        r"<p>17) block plain matrix:</p><tg-math-block>\matrix{1 & 2 \cr 4 & -3}</tg-math-block>"
+        r"<p>18) block plain pmatrix:</p><tg-math-block>\pmatrix{1 & 2 \cr 4 & -3}</tg-math-block>"
+        r"<p>19) inline simple frac: <tg-math>\frac{1}{ad-bc}</tg-math></p>"
+        r"<p>20) inline left[ matrix right]: A=<tg-math>\left[\begin{matrix} 1 & 2 \\ 4 & -3 \end{matrix}\right]</tg-math> hole?</p>"
     )
     r1 = await tg_post("sendRichMessage", {"chat_id": OWNER_ID, "rich_message": {"html": html}})
-    md = (
-        "**🧪 Matrix LaTeX TEST 2 (markdown field)**\n\n"
-        "8) markdown block bmatrix:\n\n"
-        r"$$\begin{bmatrix} 1 & 2 \\ 4 & -3 \end{bmatrix}$$" "\n\n"
-        "9) markdown inline: "
-        r"$\begin{bmatrix} 1 & 2 \\ 4 & -3 \end{bmatrix}$"
-    )
-    r2 = await tg_post("sendRichMessage", {"chat_id": OWNER_ID, "rich_message": {"markdown": md}})
-    def _summ(r):
-        res = r.get("result") or {}
-        blocks = ((res.get("rich_message") or {}).get("blocks")) or []
-        return {"ok": bool(r.get("ok")), "message_id": res.get("message_id"),
-                "error": r.get("description"),
-                "blocks": [{"type": b.get("type"), "expression": b.get("expression")} for b in blocks]}
-    return JSONResponse({"html_test": _summ(r1), "markdown_test": _summ(r2)})
+    res = r1.get("result") or {}
+    blocks = ((res.get("rich_message") or {}).get("blocks")) or []
+    return JSONResponse({"ok": bool(r1.get("ok")), "message_id": res.get("message_id"),
+                         "error": r1.get("description"),
+                         "blocks": [{"type": b.get("type"), "expression": b.get("expression")} for b in blocks]})
 
 @app.get("/api/auto-csv/list")
 async def auto_csv_list(request: Request, limit: int = 100):
