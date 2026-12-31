@@ -1228,6 +1228,38 @@ async def _lms_job_db_read(job_id: str) -> dict:
     return None
 DM_STOP_FLAGS = {}   # uid -> True while user has requested /stop (checked inside Poll Practice loop)
 DM_LAST_SESSION = {}  # uid -> in-memory mirror, kept in sync with D1 (see dm_session_set/get below)
+# Per-user + per-cache progress (Amir 2026-12-31: thamiye abar shuru korle
+# jekhane thamse sekhan thekei porer gula ashuk, first theke na). DM_LAST_SESSION
+# is a single slot per user, so starting another chapter overwrote the resume
+# point and re-clicking the Poll/Quiz link restarted from question 1. This
+# store is keyed by (uid, kind, cache_id), updated after EVERY poll/question,
+# and consulted on every entry path (link click, Same Poll/Quiz, resume button).
+DM_PROGRESS = {}      # (uid, kind, cache_id) -> dict, D1 mirror below
+DM_POLL_ACTIVE = set()  # (uid, cache_id) with a Poll Practice loop running now
+
+def _dm_prog_key(uid, kind, cache_id):
+    return f"dm_prog_{uid}_{kind}_{cache_id}"
+
+async def dm_progress_get(uid, kind, cache_id):
+    k = (uid, kind, cache_id)
+    if k in DM_PROGRESS:
+        return DM_PROGRESS[k]
+    try:
+        val = await d1_get(_dm_prog_key(uid, kind, cache_id))
+    except Exception:
+        val = None
+    if isinstance(val, dict) and val:
+        DM_PROGRESS[k] = val
+        return val
+    return None
+
+def dm_progress_set(uid, kind, cache_id, prog):
+    DM_PROGRESS[(uid, kind, cache_id)] = prog
+    asyncio.create_task(d1_set(_dm_prog_key(uid, kind, cache_id), prog, ttl=86400 * 3))
+
+def dm_progress_clear(uid, kind, cache_id):
+    DM_PROGRESS.pop((uid, kind, cache_id), None)
+    asyncio.create_task(d1_del(_dm_prog_key(uid, kind, cache_id)))
 
 async def dm_session_set(uid: int, session: dict):
     """Persist a user's last poll/quiz session to D1 (survives HF restarts)
@@ -39838,14 +39870,14 @@ def _poll_end_kb(cache_id: str, cache: dict) -> dict:
         kb["inline_keyboard"].append([{"text": "↩️ Back to Source", "url": back_url}])
     return kb
 
-async def handle_poll_again(cache_id: str, user: dict, chat_id: int, start_index: int = 0):
+async def handle_poll_again(cache_id: str, user: dict, chat_id: int, start_index: int = None):
     try:
         await _handle_poll_again_inner(cache_id, user, chat_id, start_index=start_index)
     except Exception as e:
         logger.error(f"[PollAgain] CRASHED cache={cache_id[:8]}: {e}")
         await notify_owner(f"⚠️ Poll Solve crashed (cache={cache_id[:8]}): {e}")
 
-async def _handle_poll_again_inner(cache_id: str, user: dict, chat_id: int, start_index: int = 0):
+async def _handle_poll_again_inner(cache_id: str, user: dict, chat_id: int, start_index: int = None):
     settings = await db_get_settings()
     tag = settings.get("tag", "")
     exp_footer = settings.get("exp_footer", "")
@@ -39855,12 +39887,39 @@ async def _handle_poll_again_inner(cache_id: str, user: dict, chat_id: int, star
         return
 
     uid = user.get("id")
-    DM_STOP_FLAGS[uid] = False
-    await dm_session_set(uid, {"cache_id": cache_id, "kind": "poll", "resume_index": start_index})
-
     mcqs = cache["mcq_data"]
     topic = cache["topic"]
     page = cache["page_number"]
+    total = len(mcqs)
+
+    # Resume point: explicit button value vs saved progress — whichever is
+    # FURTHER, so a stale resume button / fresh link click never repeats
+    # polls already sent. Finished set (next >= total) starts fresh.
+    _prog = await dm_progress_get(uid, "poll", cache_id)
+    _saved_next = int((_prog or {}).get("next_index") or 0)
+    if start_index is None:
+        start_index = _saved_next
+    else:
+        start_index = max(int(start_index or 0), _saved_next)
+    if start_index >= total:
+        start_index = 0
+        dm_progress_clear(uid, "poll", cache_id)
+
+    if (uid, cache_id) in DM_POLL_ACTIVE:
+        await send_msg(chat_id, "▶️ Poll Practice ইতিমধ্যে চলছে — থামাতে চাইলে <b>/stop</b> লিখো, তারপর আবার শুরু করলে যেখানে থামবে সেখান থেকেই পরেরগুলো আসবে।", parse_mode="HTML")
+        return
+    DM_POLL_ACTIVE.add((uid, cache_id))
+    try:
+        await _poll_loop(cache_id, user, chat_id, cache, start_index)
+    finally:
+        DM_POLL_ACTIVE.discard((uid, cache_id))
+
+async def _poll_loop(cache_id: str, user: dict, chat_id: int, cache: dict, start_index: int):
+    uid = user.get("id")
+    DM_STOP_FLAGS[uid] = False
+    await dm_session_set(uid, {"cache_id": cache_id, "kind": "poll", "resume_index": start_index})
+    mcqs = cache["mcq_data"]
+    topic = cache["topic"]
     total = len(mcqs)
 
     img_id = cache.get("image_file_id")
@@ -39898,6 +39957,7 @@ async def _handle_poll_again_inner(cache_id: str, user: dict, chat_id: int, star
         q_raw = (mcq.get("question") or "").strip()
         if not q_raw or len(opts) < 2 or all(not (o or "").strip() for o in opts):
             skipped_empty += 1
+            dm_progress_set(uid, "poll", cache_id, {"next_index": i + 1, "total": total})
             logger.warning(f"[PollAgain] skipped q{i+1}/{total}: empty question or options in cache")
             continue
         # pad missing/empty options up to 4, cap at 4 (A-D) — defensive, even if
@@ -39912,6 +39972,10 @@ async def _handle_poll_again_inner(cache_id: str, user: dict, chat_id: int, star
         if exp_footer:
             exp = f"{exp}\n{exp_footer}"
         poll_res = await send_poll(chat_id, q_text, opts, ans_idx, explanation=exp)
+        # Progress after EVERY poll (not only on /stop): leaving without
+        # stopping, bot restart, or re-clicking the link resumes at i+1.
+        dm_progress_set(uid, "poll", cache_id, {"next_index": i + 1, "total": total})
+        await dm_session_set(uid, {"cache_id": cache_id, "kind": "poll", "resume_index": i + 1})
         if not poll_res.get("ok"):
             poll_fail_count += 1
             _desc = (poll_res.get("description") or "").lower()
@@ -39931,6 +39995,8 @@ async def _handle_poll_again_inner(cache_id: str, user: dict, chat_id: int, star
 
     if stopped_by_user:
         DM_STOP_FLAGS.pop(uid, None)
+        # i = first poll NOT sent yet — resume sends from here (porer gula).
+        dm_progress_set(uid, "poll", cache_id, {"next_index": i, "total": total})
         await dm_session_set(uid, {"cache_id": cache_id, "kind": "poll", "resume_index": i})
         await send_msg(
             chat_id,
@@ -39944,6 +40010,8 @@ async def _handle_poll_again_inner(cache_id: str, user: dict, chat_id: int, star
         )
         return
 
+    # Set finished — clear progress so Same Poll / link starts fresh.
+    dm_progress_clear(uid, "poll", cache_id)
     end_text = (
         f"✅ <b>Poll শেষ!</b>\n\n🎯 Topic: {topic}\n"
         f"📝 {total} টি poll পাঠানো হয়েছে!\n\n🔄 আবার practice করতে বা নতুন poll চাইলে নিচের বাটন চাপো।"
@@ -40429,6 +40497,34 @@ async def start_sequential_quiz(chat_id: int, uid: int, uname: str,
         return
 
     all_mcqs = cache["mcq_data"]
+
+    # Resume (Amir 2026-12-31): plain link click / Same Quiz with an
+    # unfinished run of THIS cache continues from the next unanswered
+    # question, never from question 1. Sources, in order: live qs state
+    # (left without stopping), then saved per-cache progress (after /stop
+    # or a restart). Explicit indices (resume button / mistake practice)
+    # are honoured as given; practice mode never touches quiz progress.
+    _resumed_from = None
+    if indices is None and mode == "quiz":
+        _live = await qs_get(uid)
+        if _live and _live.get("cache_id") == cache_id and _live.get("mode", "quiz") == "quiz":
+            _src = _live.get("src_indices")
+            _idx = int(_live.get("idx") or 0)
+            _remaining = (_src[_idx:] if _src is not None
+                          else list(range(_idx, len(_live.get("mcqs") or []))))
+            if _remaining and _idx > 0:
+                indices = _remaining
+                _resumed_from = _remaining[0]
+        if indices is None:
+            _prog = await dm_progress_get(uid, "quiz", cache_id)
+            _remaining = (_prog or {}).get("resume_indices")
+            if _remaining:
+                indices = [i for i in _remaining if isinstance(i, int) and 0 <= i < len(all_mcqs)]
+                if indices:
+                    _resumed_from = indices[0]
+                else:
+                    indices = None
+
     mcqs = [all_mcqs[i] for i in indices if i < len(all_mcqs)] if indices is not None else all_mcqs
 
     if not mcqs:
@@ -40437,7 +40533,12 @@ async def start_sequential_quiz(chat_id: int, uid: int, uname: str,
 
     settings = await db_get_settings()
     await qs_del(uid)
-    await dm_session_set(uid, {"cache_id": cache_id, "kind": "quiz"})
+    await dm_session_set(uid, {"cache_id": cache_id, "kind": "quiz",
+                               "resume_indices": indices})
+    if mode == "quiz":
+        dm_progress_set(uid, "quiz", cache_id,
+                        {"resume_indices": indices if indices is not None
+                         else list(range(len(all_mcqs))), "total": len(all_mcqs)})
 
     state = {
         "cache_id": cache_id, "mcqs": mcqs,
@@ -40457,8 +40558,10 @@ async def start_sequential_quiz(chat_id: int, uid: int, uname: str,
     page = cache["page_number"]
     total = len(mcqs)
 
+    _resume_line = (f"▶️ যেখানে থেমেছিলে সেখান থেকেই চলবে — বাকি {total} টা প্রশ্ন।\n"
+                    if _resumed_from else "")
     pre_caption = (
-        f"{title}\n\n🌟 Topic: {topic}\n"
+        f"{title}\n\n🌟 Topic: {topic}\n{_resume_line}"
         f"📝 Total MCQ: {total}\n⏱️ প্রতিটা প্রশ্নে {QUIZ_Q_SEC} সেকেন্ড সময়\n\n"
         f"🛑 মাঝপথে থামাতে চাইলে <b>/stop</b> বা <b>stop</b> লিখো — যেখানে থামবে, "
         f"সেখান থেকেই \"▶️ আবার শুরু করুন\" বাটনে আবার শুরু করতে পারবে।\n\n"
@@ -40552,6 +40655,12 @@ async def _send_quiz_question_inner(uid: int):
     st["answered"] = False
     st["timer_task"] = None
     await qs_set(uid, st)
+    if st.get("mode", "quiz") == "quiz":
+        _src = st.get("src_indices")
+        _remaining = (_src[st["idx"]:] if _src is not None
+                      else list(range(st["idx"], len(st["mcqs"]))))
+        dm_progress_set(uid, "quiz", st["cache_id"],
+                        {"resume_indices": _remaining, "total": len(st["mcqs"])})
     st["timer_task"] = _spawn_task(_quiz_timeout(uid, st["poll_id"]))
 
 async def _quiz_timeout(uid: int, poll_id: str):
@@ -40699,6 +40808,9 @@ async def handle_poll_answer(pa: dict):
 async def _finish_quiz(uid: int):
     st = await qs_get(uid)
     await qs_del(uid)
+    if st and st.get("mode", "quiz") == "quiz" and st.get("cache_id"):
+        # Finished — clear progress so Same Quiz / link starts fresh.
+        dm_progress_clear(uid, "quiz", st["cache_id"])
     if st:
         st["timer_task"] = None
     if not st:
@@ -42544,6 +42656,10 @@ async def handle_message(msg: dict):
                 "cache_id": quiz_st["cache_id"], "kind": "quiz",
                 "resume_indices": remaining_indices,
             })
+            if quiz_st.get("mode", "quiz") == "quiz":
+                dm_progress_set(uid, "quiz", quiz_st["cache_id"],
+                                {"resume_indices": remaining_indices,
+                                 "total": all_len})
             await qs_del(uid)
             await send_msg(
                 chat_id,
@@ -43803,6 +43919,15 @@ async def handle_callback(query: dict):
             else:
                 resume_cache_id = data[len("dmresume_"):]
                 sess = await dm_session_get(uid)
+                if not (sess and sess.get("cache_id") == resume_cache_id):
+                    _pp = await dm_progress_get(uid, "poll", resume_cache_id)
+                    _qq = await dm_progress_get(uid, "quiz", resume_cache_id)
+                    if _qq and _qq.get("resume_indices"):
+                        sess = {"cache_id": resume_cache_id, "kind": "quiz",
+                                "resume_indices": _qq["resume_indices"]}
+                    elif _pp:
+                        sess = {"cache_id": resume_cache_id, "kind": "poll",
+                                "resume_index": _pp.get("next_index", 0)}
                 kind = sess["kind"] if sess and sess.get("cache_id") == resume_cache_id else "poll"
             DM_STOP_FLAGS[uid] = False
             if kind == "quiz":
