@@ -926,6 +926,29 @@ async def send_rich_msg(chat_id, markdown_text: str, fallback_text: str = None) 
         logger.warning(f"[RichMsg] sendRichMessage failed, falling back to plain text: {e}")
     return await send_msg(chat_id, fallback_text if fallback_text else markdown_text, parse_mode="HTML")
 
+
+async def send_rich_html_msg(chat_id, html_text: str, fallback_text: str = None) -> dict:
+    """
+    sendRichMessage with raw Rich HTML (Bot API 10.1+), bypassing
+    telegramify-markdown richify() -- richify doubles LaTeX backslashes
+    (\\begin{bmatrix}), which breaks <tg-math> rendering. Here the HTML
+    is built by the caller so LaTeX stays exact (\begin{bmatrix}...).
+    Falls back to plain sendMessage so the message is never lost.
+    """
+    try:
+        result = await tg_post("sendRichMessage", {
+            "chat_id": chat_id,
+            "rich_message": {"html": html_text},
+        })
+        if result.get("ok"):
+            return result
+        logger.warning(f"[RichHtml] sendRichMessage rejected, falling back: {result.get('description')}")
+    except Exception as e:
+        logger.warning(f"[RichHtml] sendRichMessage failed, falling back: {e}")
+    if fallback_text:
+        return await send_msg(chat_id, fallback_text, parse_mode="HTML")
+    return {"ok": False, "error": "rich html failed, no fallback"}
+
 async def edit_rich_msg(chat_id, message_id: int, markdown_text: str, fallback_text: str = None) -> dict:
     """
     editMessageText er notun (Bot API 10.1+) `rich_message` param diye
