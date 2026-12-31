@@ -135,7 +135,7 @@ from core import (
     download_large_file_to_disk,
     compress_pdf_to_target,
     db_get_settings, db_save_settings, db_save_settings_field, db_is_owner_or_admin, db_track_user, db_save_session,
-    db_save_mcq_cache, db_update_cache, db_get_mcq_cache,
+    db_save_mcq_cache, db_save_mcq_cache_deduped, db_update_cache, db_get_mcq_cache,
     db_get_new_gen_count, db_increment_gen_count, db_save_leaderboard,
     db_get_channels, db_save_channel, db_delete_channel, db_rename_channel, db_save_last_quiz, db_get_last_quiz,
     db_save_csv_job, db_update_csv_job_progress, db_finish_csv_job, db_get_incomplete_csv_jobs,
@@ -1402,8 +1402,7 @@ async def _send_one_lms_batch(channel_id: str, thread_id: int, topic: str, mcqs:
         raise RuntimeError(pre_r.get("description") or "Pre-message send failed")
     pre_msg_id = pre_r["result"]["message_id"]
 
-    batch_cache_id = gen_session_id()
-    await db_save_mcq_cache(batch_cache_id, batch_cache_id, 0, topic, mcqs, channel_id=channel_id)
+    batch_cache_id, _cache_reused = await db_save_mcq_cache_deduped(topic, mcqs, channel_id=channel_id)
 
     sent, first_link, first_poll_msg_id = await _send_csv_polls_to_channel(
         channel_id, mcqs, topic, chat_id=0, pre_msg_id=pre_msg_id,
@@ -1574,8 +1573,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                 _g_all = [m for b in (_gg.get("batches") or []) for m in (b.get("mcqs") or [])]
                 if _g_all:
                     try:
-                        _fcid = gen_session_id()
-                        await db_save_mcq_cache(_fcid, _fcid, 0, (_gg.get("exam_title") or "MCQ"), _g_all, channel_id=channel_id)
+                        _fcid, _cache_reused = await db_save_mcq_cache_deduped((_gg.get("exam_title") or "MCQ"), _g_all, channel_id=channel_id)
                         g_full_quiz_links[_gi] = f"https://t.me/{bot_un}?start=pdf_{_fcid}"
                     except Exception as e:
                         logger.warning(f"[LMS-Send-Multi] full-exam cache failed: {e}")
@@ -1802,8 +1800,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                     mcqs = batch.get("mcqs") or []
                     _serial += 1
                     total_mcq += len(mcqs)
-                    cache_id = gen_session_id()
-                    await db_save_mcq_cache(cache_id, cache_id, 0, topic, mcqs, channel_id=channel_id)
+                    cache_id, _cache_reused = await db_save_mcq_cache_deduped(topic, mcqs, channel_id=channel_id)
                     poll_link = f"https://t.me/{bot_un}?start=poll_{cache_id}"
                     quiz_link = f"https://t.me/{bot_un}?start=pdf_{cache_id}"
                     pdf_link = f"{CF_WORKER_URL_2}/api/premium-pdf-view/{cache_id}"
@@ -1880,8 +1877,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                 _full_quiz = ""
                 if _g_all and not website_only and links_variant not in ("website_rapid", "main_only"):
                     try:
-                        _fcid = gen_session_id()
-                        await db_save_mcq_cache(_fcid, _fcid, 0, g_title or "MCQ", _g_all, channel_id=channel_id)
+                        _fcid, _cache_reused = await db_save_mcq_cache_deduped(g_title or "MCQ", _g_all, channel_id=channel_id)
                         _full_quiz = f"https://t.me/{bot_un}?start=pdf_{_fcid}"
                     except Exception as e:
                         logger.warning(f"[LMS-Send-Links] full-exam cache failed: {e}")
@@ -2146,8 +2142,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
         _all_batch_mcqs = [m for b in batches for m in (b.get("mcqs") or [])]
         if _all_batch_mcqs:
             try:
-                _fcid = gen_session_id()
-                await db_save_mcq_cache(_fcid, _fcid, 0, exam_title or "MCQ", _all_batch_mcqs, channel_id=channel_id)
+                _fcid, _cache_reused = await db_save_mcq_cache_deduped(exam_title or "MCQ", _all_batch_mcqs, channel_id=channel_id)
                 full_quiz_link = f"https://t.me/{await get_bot_username()}?start=pdf_{_fcid}"
             except Exception as e:
                 logger.warning(f"[LMS-Send] full-exam cache failed: {e}")
@@ -2720,6 +2715,27 @@ async def lms_send_channel(request: Request):
     asyncio.create_task(_lms_job_db_write(job_id, LMS_SEND_JOBS[job_id]))
     _spawn_task(_run_lms_channel_send_job(job_id, channel_id, thread_id, batches, exam_title, subject, links_only=links_only, exam_groups=exam_groups, links_variant=links_variant, chapter=chapter))
     return JSONResponse({"ok": True, "job_id": job_id})
+
+
+
+@app.post("/api/quiz-cache/resolve")
+async def quiz_cache_resolve(request: Request):
+    """{topic, mcqs} + x-api-secret -> deduped cache_id, NO Telegram post."""
+    if not _auto_csv_authorized(request):
+        return JSONResponse({"error": "Unauthorized"}, status_code=403)
+    try:
+        data = await request.json()
+    except Exception:
+        return JSONResponse({"error": "JSON body lagbe: {topic, mcqs}"},
+                            status_code=400)
+    topic = str(data.get("topic") or "MCQ").strip() or "MCQ"
+    mcqs = data.get("mcqs") or []
+    if not isinstance(mcqs, list) or not mcqs:
+        return JSONResponse({"error": "mcqs required"}, status_code=400)
+    cache_id, reused = await db_save_mcq_cache_deduped(
+        topic, mcqs, channel_id=str(data.get("channel_id") or "") or None)
+    return JSONResponse({"ok": True, "cache_id": cache_id,
+                         "reused": reused, "mcq_count": len(mcqs)})
 
 
 @app.get("/api/lms-send-channel/status/{job_id}")
