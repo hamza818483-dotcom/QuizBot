@@ -39885,59 +39885,89 @@ _MATRIX_ROWVEC_RE = re.compile(r"\[(-?[0-9A-Za-z]+(?:\s+-?[0-9A-Za-z]+)+)\]")
 def _matrix_cell_latex(c: str) -> str:
     return c.strip().replace("−", "-").replace("×", r"\times ")
 
-def _bmatrix_html(rows) -> str:
-    body = r" \\ ".join(" &amp; ".join(_html_mod.escape(_matrix_cell_latex(c)) for c in row) for row in rows)
-    return "<tg-math>" + r"\begin{bmatrix}" + body + r"\end{bmatrix}" + "</tg-math>"
+def _matrix_unicode(rows) -> str:
+    """Exact bracket structure as Unicode text. NOTE (Amir phone 2026-12-31):
+    <tg-math>\\begin{bmatrix} renders BLANK on his Telegram client, so the
+    matrix is drawn with bracket glyphs in a monospace <pre> block instead --
+    same structure, guaranteed visible."""
+    cells = [[c.strip() for c in row] for row in rows]
+    ncols = max(len(r) for r in cells)
+    widths = [max(len(r[j]) if j < len(r) else 0 for r in cells) for j in range(ncols)]
+    def fmt(row):
+        return "  ".join((row[j] if j < len(row) else "").center(widths[j]) for j in range(ncols))
+    if len(cells) == 1:
+        return "[ " + fmt(cells[0]) + " ]"
+    lines = []
+    for idx, row in enumerate(cells):
+        left = "⎡" if idx == 0 else ("⎣" if idx == len(cells) - 1 else "⎢")
+        right = "⎤" if idx == 0 else ("⎦" if idx == len(cells) - 1 else "⎥")
+        lines.append(f"{left} {fmt(row)} {right}")
+    return "\n".join(lines)
 
-def _matrix_text_to_rich_html(text: str):
-    """Bracket-matrix notation -> <tg-math> bmatrix. Returns (html, found)."""
-    if not text:
-        return "", False
-    found = False
-    parts = []
-    last = 0
-    # nested [[..],[..]] first
+def _matrix_spans(text: str):
     spans = []
     for m in _MATRIX_NESTED_RE.finditer(text):
         rows = [row.split(",") for row in re.findall(r"\[([^\[\]]*)\]", m.group(1))]
         if rows:
-            spans.append((m.start(), m.end(), _bmatrix_html(rows)))
+            spans.append((m.start(), m.end(), _matrix_unicode(rows)))
     for m in _MATRIX_ROWVEC_RE.finditer(text):
         cells = m.group(1).split()
-        if len(cells) >= 2 and not any(m.start() < e and s < m.end() for s, e, _ in spans):
-            spans.append((m.start(), m.end(), _bmatrix_html([cells])))
+        if len(cells) >= 2 and not any(m.start() < e and st < m.end() for st, e, _ in spans):
+            spans.append((m.start(), m.end(), _matrix_unicode([cells])))
     spans.sort()
+    return spans
+
+def _matrix_blocks_html(text: str):
+    """Returns (html_blocks, found). Text -> <p>, matrix -> <pre> bracket art."""
+    if not text:
+        return [], False
+    spans = _matrix_spans(text)
     if not spans:
-        return _html_mod.escape(text), False
-    for start, end, html_part in spans:
-        parts.append(_html_mod.escape(text[last:start]))
-        parts.append(html_part)
-        last = end
-        found = True
-    parts.append(_html_mod.escape(text[last:]))
-    return "".join(parts), found
+        return [f"<p>{_html_mod.escape(text)}</p>"], False
+    blocks, last = [], 0
+    for st, en, uni in spans:
+        seg = text[last:st].strip()
+        if seg:
+            blocks.append(f"<p>{_html_mod.escape(seg)}</p>")
+        blocks.append(f"<pre>{_html_mod.escape(uni)}</pre>")
+        last = en
+    seg = text[last:].strip()
+    if seg:
+        blocks.append(f"<p>{_html_mod.escape(seg)}</p>")
+    return blocks, True
+
+def _matrix_plain(text: str) -> str:
+    spans = _matrix_spans(text or "")
+    if not spans:
+        return text or ""
+    out, last = [], 0
+    for st, en, uni in spans:
+        out.append(text[last:st]); out.append("\n" + uni + "\n"); last = en
+    out.append(text[last:])
+    return "".join(out).strip()
 
 async def _maybe_send_matrix_rich(chat_id, i: int, total: int, question: str, opts: list):
     """
     If question/options contain matrix notation, send the exact-structure
     Rich Message first. Returns (sent_ok, options_are_matrix).
     """
-    q_html, q_found = _matrix_text_to_rich_html(question)
-    opt_htmls = []
-    opt_found = False
+    q_blocks, q_found = _matrix_blocks_html(question)
+    opt_blocks, opt_found = [], False
     for o in opts:
-        oh, of = _matrix_text_to_rich_html(o)
-        opt_htmls.append(oh)
-        opt_found = opt_found or of
+        ob, of = _matrix_blocks_html(o)
+        opt_blocks.append((ob, of)); opt_found = opt_found or of
     if not q_found and not opt_found:
         return False, False
-    lines = [f"<p><b>প্রশ্ন ({i+1}/{total})</b></p>", f"<p>{q_html}</p>"]
-    for j, oh in enumerate(opt_htmls):
-        lines.append(f"<p><b>{chr(65+j)}.</b> {oh}</p>")
-    plain = f"প্রশ্ন ({i+1}/{total})\n{question}\n" + "\n".join(
-        f"{chr(65+j)}. {o}" for j, o in enumerate(opts))
+    lines = [f"<p><b>প্রশ্ন ({i+1}/{total})</b></p>"] + q_blocks
+    for j, (ob, of) in enumerate(opt_blocks):
+        if of:
+            lines.append(f"<p><b>{chr(65+j)}.</b></p>"); lines.extend(ob)
+        else:
+            lines.append(f"<p><b>{chr(65+j)}.</b> {_html_mod.escape(opts[j])}</p>")
+    plain = f"প্রশ্ন ({i+1}/{total})\n{_matrix_plain(question)}\n" + "\n".join(
+        f"{chr(65+j)}. {_matrix_plain(o)}" for j, o in enumerate(opts))
     r = await send_rich_html_msg(chat_id, "".join(lines),
-                                 fallback_text=_html_mod.escape(plain))
+                                 fallback_text=f"<pre>{_html_mod.escape(plain)}</pre>")
     return bool(r.get("ok")), opt_found
 
 async def handle_poll_again(cache_id: str, user: dict, chat_id: int, start_index: int = None):
