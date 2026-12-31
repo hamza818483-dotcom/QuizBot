@@ -1865,7 +1865,10 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                 if len(groups) > 1:
                     g_header = ""
                 else:
-                    g_header = f"🟥<b>{_html_escape(g_subject or 'MCQ')}</b>\n{sep}"
+                    g_header = (f"🟥<b>{_html_escape(g_subject or 'MCQ')}</b>\n"
+                                + (f"📚 মোট অধ্যায়: 1 | 🔰 মোট Poll: {len(_g_all)}\n"
+                                   if links_variant == "main_only" else "")
+                                + f"{sep}")
                 _box = "<blockquote>" + "\n".join(_box_head + blocks) + "</blockquote>"
                 section_texts.append((g_header + "\n" + _box) if g_header else _box)
 
