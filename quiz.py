@@ -395,14 +395,19 @@ async def handle_d1_send_cb(query: dict):
     await send_msg(chat_id, f"✅ Sent to {sent} recipients!")
 
 
-async def start_d1_quiz(chat_id: int, quiz_id: str, user: dict, mistake_qs=None, mistake_type=None):
+async def start_d1_quiz(chat_id: int, quiz_id: str, user: dict, mistake_qs=None, mistake_type=None, fresh: bool = False):
     """Start a quiz from D1 database"""
     uid = user["id"]
     uname = user.get("first_name", "Student")
 
-    # Resume (Amir 2026-12-31): thamiye abar shuru korle jekhane thamse
-    # sekhan thekei porer gula — link re-click must not reset to Q1.
-    if not mistake_qs:
+    # Amir 2027-01-01: fresh link start ignores old DM progress (Q1);
+    # only explicit resume button continues where it stopped.
+    if fresh and not mistake_qs:
+        if uid in QUIZ_TIMERS:
+            QUIZ_TIMERS[uid].cancel(); del QUIZ_TIMERS[uid]
+        QUIZ_SESSIONS.pop(uid, None)
+        await _clear_persisted_quiz_session(uid)
+    if not mistake_qs and not fresh:
         _live = QUIZ_SESSIONS.get(uid)
         if (_live and _live.get("quiz_id") == quiz_id
                 and 0 < int(_live.get("cur") or 0) < int(_live.get("tot") or 0)):
