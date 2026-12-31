@@ -45789,6 +45789,45 @@ async def tg_storage_create_topic(request: Request):
         return _tg_storage_error(f"Create topic fail: {type(e).__name__}: {e}", 502)
 
 
+
+@app.post("/api/tg-storage/messages")
+async def tg_storage_messages(request: Request):
+    """{chat_id, topic_id, limit} + x-api-secret -> topic message list."""
+    if not _auto_csv_authorized(request):
+        return _tg_storage_error("Unauthorized", 403)
+    try:
+        data = await request.json()
+    except Exception:
+        return _tg_storage_error("JSON body lagbe: {chat_id, topic_id}", 400)
+    try:
+        return await _tg_storage.list_topic_messages(
+            data.get("chat_id"), data.get("topic_id"), data.get("limit") or 100)
+    except _tg_storage.TgStorageError as e:
+        return _tg_storage_error(str(e), e.status)
+    except Exception as e:
+        logger.error(f"[TG-Storage] messages fail: {e}", exc_info=True)
+        return _tg_storage_error(f"Messages fail: {type(e).__name__}: {e}", 502)
+
+
+@app.post("/api/tg-storage/delete-messages")
+async def tg_storage_delete_messages(request: Request):
+    """{chat_id, message_ids} + x-api-secret -> message delete (userbot)."""
+    if not _auto_csv_authorized(request):
+        return _tg_storage_error("Unauthorized", 403)
+    try:
+        data = await request.json()
+    except Exception:
+        return _tg_storage_error("JSON body lagbe: {chat_id, message_ids}", 400)
+    try:
+        return await _tg_storage.delete_chat_messages(
+            data.get("chat_id"), data.get("message_ids") or [])
+    except _tg_storage.TgStorageError as e:
+        return _tg_storage_error(str(e), e.status)
+    except Exception as e:
+        logger.error(f"[TG-Storage] delete-messages fail: {e}", exc_info=True)
+        return _tg_storage_error(f"Delete fail: {type(e).__name__}: {e}", 502)
+
+
 @app.post("/api/tg-storage/upload")
 async def tg_storage_upload(request: Request, file: UploadFile = File(...),
                             chat_id: str = Form(...), title: str = Form(""),
