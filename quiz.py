@@ -42,7 +42,8 @@ async def _ensure_quiz_preview_table():
 # D1 QUIZ SESSION STATE (in-memory for active D1 quiz play)
 # Separate from legacy QUIZ_STATE (image/csv poll quiz) in app.py
 # ============================================================
-MATRIX_SENDER = None  # set by app.py: async (chat,i,total,q,opts)->(ok,opt_matrix,msg_id)
+MATRIX_SENDER = None  # set by app.py: async (chat,i,total,q,opts,first_msg_id)->(ok,opt_matrix,msg_id)
+EXPLANATION_REGISTRAR = None  # set by app.py: async (poll_id,chat,i,total,exp,reply_id)
 QUIZ_SESSIONS = {}  # uid -> quiz session dict
 QUIZ_TIMERS = {}    # uid -> asyncio.Task
 
@@ -796,7 +797,8 @@ async def send_quiz_question(chat_id: int, session: dict, force: bool = False):
     if MATRIX_SENDER:
         try:
             _rich_ok, _opt_matrix, _matrix_msg_id = await MATRIX_SENDER(
-                chat_id, session["cur"], session["tot"], q.get("question", ""), opts)
+                chat_id, session["cur"], session["tot"], q.get("question", ""), opts,
+                first_msg_id=session.get("first_msg_id"))
             if _rich_ok:
                 q_text = f"({session['cur'] + 1}/{session['tot']}) উপরের প্রশ্নের সঠিক উত্তর কোনটি?"
                 if _opt_matrix:
@@ -827,6 +829,14 @@ async def send_quiz_question(chat_id: int, session: dict, force: bool = False):
     if poll_r.get("ok"):
         logger.info(f"[Quiz][TRACE] send_poll OK uid={session.get('uid')} cur={session.get('cur')}")
         poll_id = poll_r["result"].get("poll", {}).get("id", "")
+        if EXPLANATION_REGISTRAR:
+            try:
+                asyncio.create_task(EXPLANATION_REGISTRAR(
+                    poll_id, chat_id, session["cur"], session["tot"],
+                    q.get("explanation", ""),
+                    (poll_r.get("result") or {}).get("message_id")))
+            except Exception:
+                pass
         session["_prev_pid"] = session.get("pid")
         session["pid"] = poll_id
         session["cor"] = ans_idx
