@@ -2797,6 +2797,146 @@ async def db_save_mcq_cache(cache_id: str, session_id: str, page: int,
     asyncio.create_task(_d1_write())
     asyncio.create_task(r2_backup(cache_id, topic or "ATLAS MCQ", mcqs, 30, {}))
 
+
+# ============================================================
+# LMS SEND CACHE DEDUPE (2026-12-31)
+# A repeated send of the exact same topic+MCQs must reuse the
+# existing Poll/Quiz cache ID. Previously every send generated a
+# random ID and mirrored another full question JSON into
+# quiz_backups, so Agri/JU-D resends created hundreds of repeats.
+# ============================================================
+import hashlib as _hashlib
+
+_MCQ_CACHE_DEDUPE_LOCKS = {}
+
+
+def _canonical_mcqs(mcqs: list) -> str:
+    return json.dumps(mcqs or [], ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), default=str)
+
+
+def _mcq_content_hash(topic: str, mcqs: list) -> str:
+    raw = ((topic or "").strip() + "\0" + _canonical_mcqs(mcqs)).encode("utf-8")
+    return _hashlib.sha256(raw).hexdigest()
+
+
+def _deterministic_cache_id(content_hash: str, suffix: int = 0) -> str:
+    # 12-char lowercase base36 ID; same shape family as existing cache IDs,
+    # long enough that accidental collision is negligible. The suffix path
+    # is only for a pre-existing different-content row with the same ID.
+    n = int(content_hash[:16], 16)
+    chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = ""
+    for _ in range(12):
+        out = chars[n % 36] + out
+        n //= 36
+    if suffix:
+        out = out[:10] + chars[suffix % 36] + chars[(suffix // 36) % 36]
+    return out
+
+
+async def _find_existing_mcq_cache(topic: str, mcqs: list):
+    """Return (cache_id, source) for exact topic+content, else (None, '')."""
+    target = _canonical_mcqs(mcqs)
+    # Primary cache first: a hit here means Poll/Quiz handlers can read it
+    # directly. Candidate count is small because topic must match exactly.
+    try:
+        r = await sb_exec(lambda: sb.table("pdf_mcq_cache")
+                          .select("id,mcq_data,created_at")
+                          .eq("topic", topic)
+                          .order("created_at", desc=True)
+                          .limit(50).execute())
+        for row in (r.data or []):
+            if _canonical_mcqs(row.get("mcq_data") or []) == target:
+                return row.get("id"), "pdf_mcq_cache"
+    except Exception as e:
+        logger.warning(f"[MCQ-Dedupe] pdf_mcq_cache lookup failed: {e}")
+    # Backup-only hit (primary cache pruned): reuse that quiz_id and let the
+    # caller restore primary/D1 under the SAME id; mirror upsert then creates
+    # no new quiz_backups row.
+    try:
+        r = await sb_exec(lambda: sb.table("quiz_backups")
+                          .select("quiz_id,questions,created_at")
+                          .eq("name", topic)
+                          .order("created_at", desc=True)
+                          .limit(50).execute())
+        for row in (r.data or []):
+            if _canonical_mcqs(row.get("questions") or []) == target:
+                return row.get("quiz_id"), "quiz_backups"
+    except Exception as e:
+        logger.warning(f"[MCQ-Dedupe] quiz_backups lookup failed: {e}")
+    return None, ""
+
+
+async def db_save_mcq_cache_deduped(topic: str, mcqs: list,
+                                    channel_id: str = None):
+    """Save/reuse one cache row for exact topic+MCQs.
+
+    Returns (cache_id, reused). Repeated LMS sends therefore produce the
+    same Poll/Quiz links and do not add another full quiz_backups copy.
+    Changed content gets a different deterministic ID.
+    """
+    topic = (topic or "MCQ").strip() or "MCQ"
+    mcqs = mcqs or []
+    content_hash = _mcq_content_hash(topic, mcqs)
+    lock = _MCQ_CACHE_DEDUPE_LOCKS.setdefault(content_hash, asyncio.Lock())
+    async with lock:
+        existing_id, source = await _find_existing_mcq_cache(topic, mcqs)
+        if existing_id:
+            if source == "quiz_backups":
+                # Restore primary/D1 under the existing ID. quiz_backups
+                # mirror is an upsert on quiz_id, so row count stays flat.
+                await db_save_mcq_cache(existing_id, existing_id, 0, topic,
+                                        mcqs, channel_id=channel_id)
+            else:
+                # Ensure this exact ID also has its durability backup. If it
+                # is missing, save once under the same ID; if present, write
+                # nothing at all.
+                try:
+                    r = await sb_exec(lambda: sb.table("quiz_backups")
+                                      .select("quiz_id")
+                                      .eq("quiz_id", existing_id)
+                                      .limit(1).execute())
+                    if not (r.data or []):
+                        await db_save_mcq_cache(existing_id, existing_id, 0,
+                                                topic, mcqs,
+                                                channel_id=channel_id)
+                except Exception as e:
+                    logger.warning(
+                        f"[MCQ-Dedupe] backup presence check failed: {e}")
+            logger.info(
+                f"[MCQ-Dedupe] reused cache_id={existing_id} source={source} "
+                f"topic={topic!r} mcqs={len(mcqs)}")
+            return existing_id, True
+
+        # New content: deterministic ID makes concurrent/restarted sends
+        # converge on one row instead of minting random duplicates.
+        suffix = 0
+        while True:
+            cache_id = _deterministic_cache_id(content_hash, suffix)
+            try:
+                r = await sb_exec(lambda: sb.table("pdf_mcq_cache")
+                                  .select("id,topic,mcq_data")
+                                  .eq("id", cache_id).limit(1).execute())
+                rows = r.data or []
+            except Exception:
+                rows = []
+            if not rows:
+                break
+            row = rows[0]
+            if (row.get("topic") == topic and
+                    _canonical_mcqs(row.get("mcq_data") or []) ==
+                    _canonical_mcqs(mcqs)):
+                return cache_id, True
+            suffix += 1  # astronomically unlikely ID collision; move on
+        await db_save_mcq_cache(cache_id, cache_id, 0, topic, mcqs,
+                                channel_id=channel_id)
+        logger.info(
+            f"[MCQ-Dedupe] created cache_id={cache_id} topic={topic!r} "
+            f"mcqs={len(mcqs)}")
+        return cache_id, False
+
+
 async def db_update_cache(cache_id: str, fields: dict):
     try:
         await sb_exec(lambda: sb.table("pdf_mcq_cache").update(fields).eq("id", cache_id).execute())
