@@ -1758,6 +1758,9 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
             exam_units = []
             for g in groups:
                 g_batches = [b for b in (g.get("batches") or []) if b.get("mcqs")]
+                if links_variant == "main_only" and g_batches:
+                    # Topic chara: sob MCQ ek main exam cache-e, sudhu Poll+Quiz.
+                    g_batches = [{"topic": (g.get("exam_title") or "MCQ"), "mcqs": [m for b in g_batches for m in (b.get("mcqs") or [])]}]
                 g_title = (g.get("exam_title") or "MCQ").strip()
                 g_subject = (g.get("subject") or "").strip()
                 blocks = []  # topic chunks, ek exam-er ek box-e jabe
@@ -1777,23 +1780,30 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                     if website_only:
                         exam_link = f"{GH_PAGES_EXAM_URL}?id={cache_id}"
                         quote_body = (
-                            f'{_serial}. <a href="{exam_link}"><b>{_html_escape(topic)}</b></a> ({len(mcqs)})\n'
+                            f'{_serial}. <b>{_html_escape(topic)}</b> ({len(mcqs)})\n'
                             f'   <a href="{exam_link}">🌐 Website Exam</a>'
                         )
                     elif poll_quiz_pdf_only:
                         quote_body = (
-                            f'{_serial}. <a href="{quiz_link}"><b>{_html_escape(topic)}</b></a> ({len(mcqs)})\n'
+                            f'{_serial}. <b>{_html_escape(topic)}</b> ({len(mcqs)})\n'
                             f'   <a href="{poll_link}">🔰 Poll Practice</a>'
                             f"   "
                             f'<a href="{quiz_link}">🔗 Quiz Solve</a>'
                             f"   "
                             f'<a href="{pdf_link}">📄 Premium PDF</a>'
                         )
+                    elif links_variant == "main_only":
+                        quote_body = (
+                            f'🎓 <b>{_html_escape(topic)}</b> ({len(mcqs)})\n'
+                            f'   <a href="{poll_link}">🔰 Poll Practice</a>'
+                            f"   "
+                            f'<a href="{quiz_link}">🔗 Quiz Solve</a>'
+                        )
                     elif links_variant == "links_only":
                         # Mood 2: ONLY Poll Practice, Quiz Solve -- no Website
                         # Exam, no Rapid Practice, no Premium PDF.
                         quote_body = (
-                            f'{_serial}. <a href="{quiz_link}"><b>{_html_escape(topic)}</b></a> ({len(mcqs)})\n'
+                            f'{_serial}. <b>{_html_escape(topic)}</b> ({len(mcqs)})\n'
                             f'   <a href="{poll_link}">🔰 Poll Practice</a>'
                             f"   "
                             f'<a href="{quiz_link}">🔗 Quiz Solve</a>'
@@ -1804,7 +1814,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                         exam_link = f"{GH_PAGES_EXAM_URL}?id={cache_id}"
                         quick_link = f"{GH_PAGES_QUICK_URL}?id={cache_id}"
                         quote_body = (
-                            f'{_serial}. <a href="{exam_link}"><b>{_html_escape(topic)}</b></a> ({len(mcqs)})\n'
+                            f'{_serial}. <b>{_html_escape(topic)}</b> ({len(mcqs)})\n'
                             f'   <a href="{exam_link}">🌐 Website Exam</a>'
                             f"   "
                             f'<a href="{quick_link}">⚡ Rapid Practice Game</a>'
@@ -1818,7 +1828,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                         exam_link = f"{GH_PAGES_EXAM_URL}?id={cache_id}"
                         quick_link = f"{GH_PAGES_QUICK_URL}?id={cache_id}"
                         quote_body = (
-                            f'{_serial}. <a href="{quiz_link}"><b>{_html_escape(topic)}</b></a> ({len(mcqs)})\n'
+                            f'{_serial}. <b>{_html_escape(topic)}</b> ({len(mcqs)})\n'
                             f'   <a href="{poll_link}">🔰 Poll Practice</a>'
                             f"   "
                             f'<a href="{quiz_link}">🔗 Quiz Solve</a>'
@@ -1836,7 +1846,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                 # Full Exam quiz link: topicwise sob MCQ ek cache-e.
                 _g_all = [m for b in g_batches for m in (b.get("mcqs") or [])]
                 _full_quiz = ""
-                if _g_all and not website_only and links_variant != "website_rapid":
+                if _g_all and not website_only and links_variant not in ("website_rapid", "main_only"):
                     try:
                         _fcid = gen_session_id()
                         await db_save_mcq_cache(_fcid, _fcid, 0, g_title or "MCQ", _g_all, channel_id=channel_id)
@@ -1844,7 +1854,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                     except Exception as e:
                         logger.warning(f"[LMS-Send-Links] full-exam cache failed: {e}")
                 _ft = _html_escape(g_title or 'MCQ')
-                _box_head = [
+                _box_head = [] if links_variant == "main_only" else [
                     (f'🎓<b>Full Exam:</b> <a href="{_full_quiz}"><b>{_ft}</b></a>'
                      if _full_quiz else f"🎓<b>Full Exam:</b> <b>{_ft}</b>"),
                     f"🌟মোট প্রশ্ন: {len(_g_all)} | 📦 টপিক: {len(blocks)}",
@@ -1886,6 +1896,9 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                     _subj = f"🟥<b>{_html_escape(exam_units[0]['subject'] or 'MCQ')}</b>\n{sep}"
                 for unit in exam_units:
                     head = "\n".join(unit["head"])
+                    _head_plain = "\n".join(
+                        __import__("re").sub(r'<a href="[^"]*">', "", h).replace("</a>", "")
+                        for h in unit["head"])
                     seg_chunks = []
                     for chunk in unit["chunks"]:
                         cand_chunks = seg_chunks + [chunk]
@@ -1899,6 +1912,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                             elif cur:
                                 out.append(cur)
                             cur, seg_chunks = "", [chunk]
+                            head = _head_plain
                             lim = limit
                         else:
                             seg_chunks = cand_chunks
@@ -1996,7 +2010,7 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
             # parts, close out with one summary post listing every topic and
             # which part it landed in (Part-01, 02, 03...) -- then pin that
             # summary too, so both the series and the index stay pinned.
-            if _n > 1:
+            if _n > 1 and links_variant not in ("links_only", "main_only"):
                 _topic_names = []
                 for g in groups:
                     for batch in (g.get("batches") or []):
