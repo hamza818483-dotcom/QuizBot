@@ -460,6 +460,13 @@ async def list_topic_messages(chat_id, topic_id=None, limit=100):
     out = []
     async for msg in client.iter_messages(entity, **kwargs):
         text = (getattr(msg, "message", None) or "")
+        # Full text + entity URLs: link-audit/verification needs the exact
+        # Poll/Quiz deep-link IDs, which text_head alone cannot prove.
+        urls = []
+        for ent in (getattr(msg, "entities", None) or []):
+            url = getattr(ent, "url", None)
+            if url:
+                urls.append(str(url))
         out.append({
             "id": int(msg.id),
             "date": msg.date.isoformat() if getattr(msg, "date", None) else None,
@@ -467,6 +474,8 @@ async def list_topic_messages(chat_id, topic_id=None, limit=100):
             "pinned": bool(getattr(msg, "pinned", False)),
             "reply_to": getattr(getattr(msg, "reply_to", None), "reply_to_top_id", None) or getattr(getattr(msg, "reply_to", None), "reply_to_msg_id", None),
             "text_head": text[:300],
+            "text": text,
+            "urls": urls,
             "text_len": len(text),
         })
     return {"ok": True, "chat_id": _parse_chat_id(chat_id), "topic_id": topic_id,
