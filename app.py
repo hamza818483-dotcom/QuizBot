@@ -2632,7 +2632,7 @@ async def lms_send_channel(request: Request):
     if not LMS_API_SECRET:
         logger.warning("[LMS-Send] SECURITY: LMS_API_SECRET not set -- endpoint accepting unauthenticated requests!")
     data = await request.json()
-    if LMS_API_SECRET and data.get("secret") != LMS_API_SECRET:
+    if LMS_API_SECRET and data.get("secret") != LMS_API_SECRET and not _auto_csv_authorized(request):
         return JSONResponse({"error": "unauthorized"}, status_code=403)
 
     channel_id = str(data.get("channel_id") or "").strip()
