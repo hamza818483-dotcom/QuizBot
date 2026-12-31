@@ -1583,7 +1583,12 @@ async def send_poll(chat_id, question: str, options: list, correct_idx: int,
     plain_data["question"] = (q_clean or question)[:300]
     plain_data["options"] = options_list
     plain_data["explanation"] = (exp_clean or explanation)[:199]
-    return await tg_post("sendPoll", plain_data)
+    result = await tg_post("sendPoll", plain_data)
+    if (not result.get("ok") and reply_to_message_id
+            and "message to be replied not found" in str(result.get("description") or "").lower()):
+        plain_data.pop("reply_to_message_id", None)
+        result = await tg_post("sendPoll", plain_data)
+    return result
 
 _OWNER_JOB_MSG = {}  # job_key -> {"msg_id": int, "lines": [str]}
 
