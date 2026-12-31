@@ -2819,8 +2819,13 @@ async def _run_lms_pagewise_send_job(job_id: str, channel_id: str, thread_id: in
             for i, mcq in enumerate(mcqs):
                 if job.get("cancel_requested"):
                     break
-                opts = mcq.get("options", [])[:4]
-                ans_idx = {"A": 0, "B": 1, "C": 2, "D": 3}.get(str(mcq.get("answer", "A")).strip().upper(), 0)
+                # Double-answer/blank MCQ: 5th option ("1+2"/"Blank") + answer E
+                # must reach the poll as-is, never truncated/defaulted to A.
+                _all_opts = list(mcq.get("options", []) or [])
+                opts = _all_opts[:4] + ([_all_opts[4]] if len(_all_opts) > 4 and str(_all_opts[4] or "").strip() else [])
+                ans_idx = {"A": 0, "B": 1, "C": 2, "D": 3, "E": 4}.get(str(mcq.get("answer", "A")).strip().upper(), 0)
+                if ans_idx >= len(opts):
+                    ans_idx = 0
                 poll_r = {"ok": False}
                 for _attempt in range(3):
                     poll_r = await send_poll(
@@ -14209,8 +14214,13 @@ async def _send_csv_polls_to_channel(
                 await edit_msg(chat_id, loading_id,
                     f"{fname_line}🛑 বন্ধ করা হয়েছে — {sent}/{total} poll পাঠানো হয়েছিল ({pct}%)")
             break
-        opts = mcq.get("options", [])[:4]
-        ans_idx = {"A": 0, "B": 1, "C": 2, "D": 3}.get(mcq.get("answer", "A"), 0)
+        # Double-answer/blank MCQ: 5th option ("1+2"/"Blank") + answer E
+        # must reach the poll as-is, never truncated/defaulted to A.
+        _all_opts = list(mcq.get("options", []) or [])
+        opts = _all_opts[:4] + ([_all_opts[4]] if len(_all_opts) > 4 and str(_all_opts[4] or "").strip() else [])
+        ans_idx = {"A": 0, "B": 1, "C": 2, "D": 3, "E": 4}.get(str(mcq.get("answer", "A")).strip().upper(), 0)
+        if ans_idx >= len(opts):
+            ans_idx = 0
 
         raw_q_text = str(mcq.get("question") or "").strip()
         _all_opts_blank = all(not str(o or "").strip() for o in opts)
