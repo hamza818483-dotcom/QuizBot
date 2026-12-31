@@ -39966,6 +39966,8 @@ def _matrix_spans(text: str):
     def add(st,en,rows,kind):
         if rows and all(rows) and not any(st < e and a < en for a,e,_,_,_ in spans):
             spans.append((st,en,_matrix_unicode(rows,kind),rows,kind))
+    for st,en,rows,kind in _matrix_latex_spans(text):
+        add(st,en,rows,kind)
     for m in _MATRIX_NESTED_RE.finditer(text):
         rows=[row.split(",") for row in re.findall(r"\[([^\[\]]*)\]",m.group(1))]
         add(m.start(),m.end(),rows,"bracket")
@@ -40026,6 +40028,385 @@ def _matrix_plain(text: str) -> str:
     out.append(text[last:])
     return "".join(out).strip()
 
+# ============================================================
+# MATRIX IMAGE EXACT VIEW (Amir approved 2027-01-01): Telegram rich
+# <tg-math> renders simple math/frac on his phone but EVERY matrix
+# environment (bmatrix/pmatrix/vmatrix/matrix/smallmatrix/array/cases/
+# aligned, inline/block/markdown) rendered BLANK in two phone tests.
+# So matrix/determinant MCQs go as ONE compact exact image (question +
+# options, drawn brackets/determinant bars, signs/order preserved)
+# immediately before the normal poll. User sees: image -> poll. No
+# extra step/message. file_id cached in D1 KV by content hash (no
+# Supabase/quiz_backups growth, repeat = resend by file_id). Any
+# render/send failure falls back automatically to the compact Unicode
+# bracket <pre> below -- never blank, never raw notation.
+# ============================================================
+_MATRIX_LATEX_RE = re.compile(
+    r"(?:\\left\s*([\[\(|]))?\s*\\begin\{(bmatrix|pmatrix|vmatrix|Bmatrix|Vmatrix|matrix|smallmatrix|array)\}"
+    r"(?:\{[lcr| ]+\})?(.*?)\\end\{\2\}\s*(?:\\right\s*[\]\)|])?",
+    re.S)
+
+def _matrix_latex_spans(text):
+    out = []
+    for m in _MATRIX_LATEX_RE.finditer(text or ""):
+        left, env, body = m.group(1), m.group(2), m.group(3)
+        kind = {"bmatrix": "bracket", "Bmatrix": "bracket", "pmatrix": "paren",
+                "vmatrix": "determinant", "Vmatrix": "determinant"}.get(env)
+        if kind is None:
+            kind = {"[": "bracket", "(": "paren", "|": "determinant"}.get(left, "bracket")
+        rows = []
+        for raw in re.split(r"\\\\(?:\[[^\]]*\])?", body):
+            raw = raw.strip()
+            if raw:
+                rows.append([c.strip() for c in raw.split("&")])
+        if rows and all(rows):
+            out.append((m.start(), m.end(), rows, kind))
+    return out
+
+_MX_RENDER_VERSION = 1
+_MX_W, _MX_PAD, _MX_FS = 1080, 40, 46
+_MX_INK, _MX_RULE, _MX_BG = (17, 17, 17), (220, 220, 220), (255, 255, 255)
+_MX_BN_RE = re.compile(r"[\u0980-\u09FF]")
+_MX_FRAC_RE = re.compile(r"\\d?frac\{([^{}]+)\}\{([^{}]+)\}|(?<![\w/])([0-9]+|[A-Za-z])/\(([^()]{1,24})\)")
+_MX_SUP_RE = re.compile(r"([A-Za-z0-9\)\]])\^\{?(-?[0-9A-Za-z]+)\}?")
+_MX_SUB_RE = re.compile(r"([A-Za-z0-9\)\]])_(\{?[0-9A-Za-z]+\}?)")
+_MX_FONT_CACHE = {}
+_MX_FILE_ID_MEM = {}
+
+def _mx_font(kind, size):
+    key = (kind, size)
+    if key in _MX_FONT_CACHE:
+        return _MX_FONT_CACHE[key]
+    from PIL import ImageFont as _F, features as _feat
+    layout = _F.Layout.RAQM if _feat.check("raqm") else _F.Layout.BASIC
+    if kind in ("bn", "bn_bold"):
+        _ensure_slide_fonts()
+        raw = _slide_fonts_registered["bold" if kind == "bn_bold" else "reg"]
+        f = _F.truetype(BytesIO(raw), size, layout_engine=layout)
+    else:
+        import glob as _glob
+        pats = {
+            "math": ["/usr/share/fonts/truetype/noto/NotoSerif-Italic.ttf",
+                     "/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf",
+                     "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+                     "/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf",
+                     "/usr/share/fonts/**/NotoSerif-Italic.ttf",
+                     "/usr/share/fonts/**/DejaVuSerif.ttf"],
+            "math_reg": ["/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
+                         "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+                         "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+                         "/usr/share/fonts/**/NotoSerif-Regular.ttf"],
+            "math_bold": ["/usr/share/fonts/truetype/noto/NotoSerif-Bold.ttf",
+                          "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+                          "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+                          "/usr/share/fonts/**/NotoSerif-Bold.ttf"],
+        }[kind]
+        path = None
+        for p in pats:
+            hits = sorted(_glob.glob(p, recursive=True)) if "*" in p else ([p] if os.path.exists(p) else [])
+            if hits:
+                path = hits[0]
+                break
+        if not path:
+            raise FileNotFoundError(f"no Latin math font for {kind}")
+        f = _F.truetype(path, size, layout_engine=layout)
+    _MX_FONT_CACHE[key] = f
+    return f
+
+def _mx_pretty(s):
+    s = (s or "")
+    for a, b in ((r"\times", "×"), (r"\cdot", "·"), (r"\pi", "π"), (r"\theta", "θ"),
+                 (r"\lambda", "λ"), (r"\alpha", "α"), (r"\beta", "β"), (r"\infty", "∞"),
+                 (r"\neq", "≠"), (r"\le", "≤"), (r"\ge", "≥"), (r"\pm", "±"),
+                 (r"\mp", "∓"), (r"\in", "∈"), (r"\det", "det"), (r"\,", " "),
+                 ("$", ""), (r"\(", ""), (r"\)", ""), (r"\[", ""), (r"\]", "")):
+        s = s.replace(a, b)
+    s = re.sub(r"\\sqrt\{([^{}]+)\}", r"√(\1)", s)
+    s = re.sub(r"\\(?:text|mathrm|mathbf|mathit)\{([^{}]+)\}", r"\1", s)
+    return s.replace("*", "·")
+
+_MX_SUP_MAP = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺", "0123456789-+")
+_MX_SUB_MAP = str.maketrans("₀₁₂₃₄₅₆₇₈₉₋₊", "0123456789-+")
+
+def _mx_norm_scripts(text):
+    text = re.sub(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+", lambda m: "^{" + m.group(0).translate(_MX_SUP_MAP) + "}", text or "")
+    text = re.sub(r"[₀₁₂₃₄₅₆₇₈₉₋₊]+", lambda m: "_{" + m.group(0).translate(_MX_SUB_MAP) + "}", text)
+    return text
+
+def _mx_text_segments(text):
+    text = _mx_norm_scripts(text)
+    segs, pos, hits = [], 0, []
+    for m in _MX_FRAC_RE.finditer(text):
+        hits.append((m.start(), m.end(), ("frac", (m.group(1) or m.group(3)).strip(),
+                                           (m.group(2) or m.group(4)).strip())))
+    for rx, tag in ((_MX_SUP_RE, "sup"), (_MX_SUB_RE, "sub")):
+        for m in rx.finditer(text):
+            if not any(m.start() < e and s < m.end() for s, e, _ in hits):
+                hits.append((m.start(), m.end(), (tag, m.group(1), m.group(2).strip("{}"))))
+    for st, en, seg in sorted(hits):
+        if st > pos:
+            segs.append(("text", text[pos:st]))
+        segs.append(seg)
+        pos = en
+    if pos < len(text):
+        segs.append(("text", text[pos:]))
+    return [s for s in segs if s[0] != "text" or s[1]]
+
+def _mx_tokenize(text):
+    segs, pos = [], 0
+    for st, en, _uni, rows, kind in _matrix_spans(text or ""):
+        segs += _mx_text_segments((text or "")[pos:st])
+        segs.append(("matrix", [[c.strip() for c in r] for r in rows], kind))
+        pos = en
+    segs += _mx_text_segments((text or "")[pos:])
+    return segs
+
+def _mx_probe():
+    from PIL import Image as _I, ImageDraw as _D
+    return _D.Draw(_I.new("RGB", (4, 4)))
+
+_MX_PROBE = None
+
+def _mx_tw(text, f):
+    global _MX_PROBE
+    if _MX_PROBE is None:
+        _MX_PROBE = _mx_probe()
+    return _MX_PROBE.textlength(text, font=f)
+
+def _mx_text_font(text, size):
+    return _mx_font("bn" if _MX_BN_RE.search(text) else "math", size)
+
+def _mx_measure(seg, size):
+    kind = seg[0]
+    if kind == "text":
+        f = _mx_text_font(seg[1], size)
+        asc, desc = f.getmetrics()
+        w = _mx_tw(_mx_pretty(seg[1]) if not _MX_BN_RE.search(seg[1]) else seg[1], f)
+        if not seg[1].strip():
+            w = max(w, size * 0.38)
+        return w, asc + desc, asc
+    if kind in ("sup", "sub"):
+        f, fs = _mx_text_font(seg[1], size), _mx_text_font(seg[2], int(size * 0.68))
+        asc, desc = f.getmetrics()
+        return _mx_tw(seg[1], f) + _mx_tw(_mx_pretty(seg[2]), fs), asc + desc, asc
+    if kind == "frac":
+        s = int(size * 0.82)
+        f = _mx_font("math", s)
+        asc, desc = f.getmetrics()
+        w = max(_mx_tw(_mx_pretty(seg[1]), f), _mx_tw(_mx_pretty(seg[2]), f)) + 22
+        half = asc + desc + 8
+        return w, half * 2, half + int(size * 0.34)
+    if kind == "matrix":
+        rows = seg[1]
+        ncols = max(len(r) for r in rows)
+        col_w = []
+        for j in range(ncols):
+            col_w.append(max((_mx_cell_measure(r[j], size)[0] if j < len(r) else 0) for r in rows))
+        cell_h = int(size * 1.32)
+        w = sum(col_w) + (ncols - 1) * 34 + 60
+        h = len(rows) * cell_h + 16
+        return w, h, h / 2 + size * 0.34
+    raise ValueError(seg)
+
+def _mx_cell_measure(cell, size):
+    segs = _mx_text_segments(cell or "")
+    if not segs:
+        return 0, size, size * 0.8
+    ms = [_mx_measure(s, size) for s in segs]
+    return sum(m[0] for m in ms), max(m[1] for m in ms), max(m[2] for m in ms)
+
+def _mx_wrap(segs, max_w, size):
+    atoms = []
+    for seg in segs:
+        if seg[0] == "text":
+            for p in re.split(r"(\s+)", seg[1]):
+                for run in re.findall(r"[\u0980-\u09FF]+|[^\u0980-\u09FF]+", p):
+                    if run:
+                        atoms.append((("text", run),) + _mx_measure(("text", run), size))
+        else:
+            atoms.append((seg,) + _mx_measure(seg, size))
+    lines, cur, cur_w = [], [], 0.0
+    for atom in atoms:
+        seg, w = atom[0], atom[1]
+        blank = seg[0] == "text" and not seg[1].strip()
+        if blank and not cur:
+            continue
+        if cur and cur_w + w > max_w and not blank:
+            lines.append(cur)
+            cur, cur_w = [], 0.0
+            if blank:
+                continue
+        cur.append(atom)
+        cur_w += w
+    if cur:
+        lines.append(cur)
+    return lines or [[]]
+
+def _mx_line_h(line):
+    if not line:
+        return 0, 0, 0
+    above = max(a[3] for a in line)
+    below = max(a[2] - a[3] for a in line)
+    return above, below, above + below
+
+def _mx_block_h(lines, leading=14):
+    return sum(_mx_line_h(l)[2] + leading for l in lines) - (leading if lines else 0)
+
+def _mx_draw_seg(d, seg, x, baseline, size):
+    kind = seg[0]
+    if kind == "text":
+        f = _mx_text_font(seg[1], size)
+        txt = seg[1] if _MX_BN_RE.search(seg[1]) else _mx_pretty(seg[1])
+        d.text((x, baseline), txt, font=f, fill=_MX_INK, anchor="ls")
+    elif kind in ("sup", "sub"):
+        f, fs = _mx_text_font(seg[1], size), _mx_text_font(seg[2], int(size * 0.68))
+        d.text((x, baseline), seg[1], font=f, fill=_MX_INK, anchor="ls")
+        dy = -int(size * 0.42) if kind == "sup" else int(size * 0.18)
+        d.text((x + _mx_tw(seg[1], f), baseline + dy), _mx_pretty(seg[2]),
+               font=fs, fill=_MX_INK, anchor="ls")
+    elif kind == "frac":
+        w, h, base = _mx_measure(seg, size)
+        f = _mx_font("math", int(size * 0.82))
+        axis = baseline - int(size * 0.34)
+        d.line([(x + 4, axis), (x + w - 4, axis)], fill=_MX_INK, width=3)
+        d.text((x + w / 2, axis - 8), _mx_pretty(seg[1]), font=f, fill=_MX_INK, anchor="ms")
+        d.text((x + w / 2, axis + 8 + f.getmetrics()[0]), _mx_pretty(seg[2]),
+               font=f, fill=_MX_INK, anchor="ms")
+    elif kind == "matrix":
+        w, h, base = _mx_measure(seg, size)
+        _mx_draw_matrix(d, seg[1], seg[2], x, baseline - base, w, h, size)
+
+def _mx_draw_matrix(d, rows, kind, x, top, w, h, size):
+    ncols = max(len(r) for r in rows)
+    col_w = [max((_mx_cell_measure(r[j], size)[0] if j < len(r) else 0) for r in rows)
+             for j in range(ncols)]
+    cell_h = (h - 16) / len(rows)
+    lw = 4
+    if kind == "bracket":
+        for bx, sgn in ((x + 8, 1), (x + w - 8, -1)):
+            d.line([(bx, top + 4), (bx, top + h - 4)], fill=_MX_INK, width=lw)
+            d.line([(bx, top + 4), (bx + sgn * 16, top + 4)], fill=_MX_INK, width=lw)
+            d.line([(bx, top + h - 4), (bx + sgn * 16, top + h - 4)], fill=_MX_INK, width=lw)
+    elif kind == "determinant":
+        for bx in (x + 8, x + w - 8):
+            d.line([(bx, top + 4), (bx, top + h - 4)], fill=_MX_INK, width=lw)
+    else:  # paren
+        for bx, sgn in ((x + 22, 1), (x + w - 22, -1)):
+            pts = [(bx - sgn * 16 * math.sin(math.pi * (t / 40)),
+                    top + 4 + (t / 40) * (h - 8)) for t in range(41)]
+            d.line(pts, fill=_MX_INK, width=lw, joint="curve")
+    cx = x + 30
+    for j in range(ncols):
+        for i, row in enumerate(rows):
+            if j < len(row):
+                segs = _mx_text_segments(row[j])
+                cw, ch, cbase = _mx_cell_measure(row[j], size)
+                sx = cx + (col_w[j] - cw) / 2
+                baseline = top + 8 + cell_h * (i + 0.5) + size * 0.34
+                for s in segs:
+                    _mx_draw_seg(d, s, sx, baseline, size)
+                    sx += _mx_measure(s, size)[0]
+        cx += col_w[j] + 34
+
+def _mx_draw_lines(d, lines, x, y, size, leading=14):
+    for line in lines:
+        above, below, lh = _mx_line_h(line)
+        baseline, cx = y + above, x
+        for seg, w, h, base in line:
+            _mx_draw_seg(d, seg, cx, baseline, size)
+            cx += w
+        y += lh + leading
+    return y
+
+def _render_matrix_mcq_png(i, total, question, opts):
+    from PIL import Image as _I, ImageDraw as _D
+    inner = _MX_W - 2 * _MX_PAD
+    q_segs, opt_segs = _mx_tokenize(question), [_mx_tokenize(o) for o in opts]
+    # shrink whole image font if a matrix is wider than the card
+    size = _MX_FS
+    widest = 0
+    for segs in [q_segs] + opt_segs:
+        for s in segs:
+            if s[0] == "matrix":
+                widest = max(widest, _mx_measure(s, size)[0])
+    if widest > inner - 60:
+        size = max(28, int(size * (inner - 60) / widest))
+    q_lines = _mx_wrap(q_segs, inner, size)
+    label_w = 58
+    half = (inner - 36) / 2
+    opt_widths = [sum(_mx_measure(s, size)[0] for s in segs) for segs in opt_segs]
+    two_col = len(opts) >= 4 and all(label_w + w <= half for w in opt_widths)
+    if two_col:
+        opt_lines = [_mx_wrap(s, half - label_w, size) for s in opt_segs]
+        nrows = (len(opts) + 1) // 2
+        row_h = [max(_mx_block_h(opt_lines[r * 2]),
+                     _mx_block_h(opt_lines[r * 2 + 1]) if r * 2 + 1 < len(opts) else 0)
+                 for r in range(nrows)]
+        opts_h = sum(row_h) + 26 * (nrows - 1)
+    else:
+        opt_lines = [_mx_wrap(s, inner - label_w, size) for s in opt_segs]
+        opts_h = sum(_mx_block_h(l) for l in opt_lines) + 26 * (len(opts) - 1)
+    header_h = 64
+    height = int(_MX_PAD + header_h + 18 + _mx_block_h(q_lines) + 34 + opts_h + _MX_PAD)
+    img = _I.new("RGB", (_MX_W, height), _MX_BG)
+    d = _D.Draw(img)
+    d.text((_MX_PAD, _MX_PAD), f"প্রশ্ন ({i + 1}/{total})",
+           font=_mx_font("bn_bold", 44), fill=_MX_INK, anchor="la")
+    d.line([(_MX_PAD, _MX_PAD + header_h), (_MX_W - _MX_PAD, _MX_PAD + header_h)],
+           fill=_MX_RULE, width=2)
+    y = _mx_draw_lines(d, q_lines, _MX_PAD, _MX_PAD + header_h + 18, size) + 20
+
+    def draw_option(j, ox, oy):
+        above = _mx_line_h(opt_lines[j][0])[0] if opt_lines[j] else size
+        d.text((ox, oy + above), f"{chr(65 + j)}.",
+               font=_mx_font("math_bold", size), fill=_MX_INK, anchor="ls")
+        _mx_draw_lines(d, opt_lines[j], ox + label_w, oy, size)
+
+    if two_col:
+        for r in range(nrows):
+            draw_option(r * 2, _MX_PAD, y)
+            if r * 2 + 1 < len(opts):
+                draw_option(r * 2 + 1, _MX_PAD + half + 36, y)
+            y += row_h[r] + 26
+    else:
+        for j in range(len(opts)):
+            draw_option(j, _MX_PAD, y)
+            y += _mx_block_h(opt_lines[j]) + 26
+    buf = BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+async def _send_matrix_image(chat_id, i, total, question, opts):
+    """True if exact image sent. Cache: memory -> D1 file_id -> render+upload."""
+    payload = json.dumps([_MX_RENDER_VERSION, i, total, question, list(opts)],
+                         ensure_ascii=False, separators=(",", ":"))
+    key = "mximg_" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    fid = _MX_FILE_ID_MEM.get(key)
+    if not fid:
+        try:
+            hit = await asyncio.wait_for(d1_get(key), timeout=4)
+            if isinstance(hit, dict):
+                fid = hit.get("file_id")
+        except Exception:
+            fid = None
+    if fid:
+        r = await send_photo_by_id(chat_id, fid, "")
+        if r.get("ok"):
+            _MX_FILE_ID_MEM[key] = fid
+            return True
+        _MX_FILE_ID_MEM.pop(key, None)  # stale file_id -> re-render once
+    png = await asyncio.to_thread(_render_matrix_mcq_png, i, total, question, opts)
+    r = await send_photo(chat_id, png, "")
+    if not r.get("ok"):
+        return False
+    try:
+        fid = r["result"]["photo"][-1]["file_id"]
+        _MX_FILE_ID_MEM[key] = fid
+        _spawn_task(d1_set(key, {"file_id": fid}, ttl=31536000))
+    except Exception:
+        pass
+    return True
+
 async def _maybe_send_matrix_rich(chat_id, i: int, total: int, question: str, opts: list):
     q_blocks,q_found=_matrix_blocks_html(question)
     opt_blocks=[]; opt_found=False
@@ -40034,6 +40415,13 @@ async def _maybe_send_matrix_rich(chat_id, i: int, total: int, question: str, op
         opt_blocks.append((ob,of)); opt_found=opt_found or of
     if not q_found and not opt_found:
         return False, False
+    # Exact image first (Amir approved); automatic Unicode fallback below.
+    try:
+        if await _send_matrix_image(chat_id, i, total, question, opts):
+            return True, opt_found
+        logger.warning(f"[MatrixImg] image send failed q{i+1}/{total}, Unicode fallback")
+    except Exception as e:
+        logger.warning(f"[MatrixImg] failed q{i+1}/{total}, Unicode fallback: {e}")
     lines=[f"<p><b>প্রশ্ন ({i+1}/{total})</b></p>"]+q_blocks
     for ob,of in opt_blocks:
         lines.extend(ob)
@@ -40144,8 +40532,8 @@ async def _poll_loop(cache_id: str, user: dict, chat_id: int, cache: dict, start
             continue
         # pad missing/empty options up to 4, cap at 4 (A-D) — defensive, even if
         # cache has stale 5-option data from before the source-side cap existed
-        opts = [(o or "").strip() or f"Option {j+1}" for j, o in enumerate(opts)][:4]
-        ans_idx = {"A": 0, "B": 1, "C": 2, "D": 3}.get(mcq.get("answer", "A"), 0)
+        opts = [(o or "").strip() or f"Option {j+1}" for j, o in enumerate(opts)][:5]
+        ans_idx = {"A": 0, "B": 1, "C": 2, "D": 3, "E": 4}.get(mcq.get("answer", "A"), 0)
         ans_idx = min(ans_idx, len(opts) - 1)
         q_text = f"({i+1}/{total}) {q_raw}"
         if tag:
@@ -40824,8 +41212,8 @@ async def _send_quiz_question_inner(uid: int):
             await _send_quiz_question(uid)
         return
 
-    opts = [(o or "").strip() or f"Option {j+1}" for j, o in enumerate(opts)][:4]
-    ans_idx = {"A": 0, "B": 1, "C": 2, "D": 3}.get(mcq.get("answer", "A"), 0)
+    opts = [(o or "").strip() or f"Option {j+1}" for j, o in enumerate(opts)][:5]
+    ans_idx = {"A": 0, "B": 1, "C": 2, "D": 3, "E": 4}.get(mcq.get("answer", "A"), 0)
     ans_idx = min(ans_idx, len(opts) - 1)
     total = st.get("total_all") or len(st["mcqs"])
     _src = st.get("src_indices")
