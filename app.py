@@ -1236,6 +1236,7 @@ DM_LAST_SESSION = {}  # uid -> in-memory mirror, kept in sync with D1 (see dm_se
 # and consulted on every entry path (link click, Same Poll/Quiz, resume button).
 DM_PROGRESS = {}      # (uid, kind, cache_id) -> dict, D1 mirror below
 DM_POLL_ACTIVE = set()  # (uid, cache_id) with a Poll Practice loop running now
+DM_POLL_GENERATION = {}  # uid -> generation; fresh link supersedes old loop
 
 def _dm_prog_key(uid, kind, cache_id):
     return f"dm_prog_{uid}_{kind}_{cache_id}"
@@ -39896,12 +39897,14 @@ def _poll_end_kb(cache_id: str, cache: dict) -> dict:
 # then the normal poll right below it. Non-matrix MCQs are untouched.
 # ============================================================
 _MATRIX_NESTED_RE = re.compile(r"\[\s*(\[[^\[\]]*\](?:\s*,\s*\[[^\[\]]*\])*)\s*\]")
+_MATRIX_PAREN_RE = re.compile(r"\(\s*(\([^()]*\)(?:\s*,\s*\([^()]*\))+)\s*\)")
+_MATRIX_DET_RE = re.compile(r"\|([^|;]+(?:;[^|;]+)+)\|")
 _MATRIX_ROWVEC_RE = re.compile(r"\[(-?[0-9A-Za-z]+(?:\s+-?[0-9A-Za-z]+)+)\]")
 
 def _matrix_cell_latex(c: str) -> str:
     return c.strip().replace("−", "-").replace("×", r"\times ")
 
-def _matrix_unicode(rows) -> str:
+def _matrix_unicode(rows, kind="bracket") -> str:
     """Exact bracket structure as Unicode text. NOTE (Amir phone 2026-12-31):
     <tg-math>\\begin{bmatrix} renders BLANK on his Telegram client, so the
     matrix is drawn with bracket glyphs in a monospace <pre> block instead --
@@ -39912,96 +39915,113 @@ def _matrix_unicode(rows) -> str:
     def fmt(row):
         return "  ".join((row[j] if j < len(row) else "").center(widths[j]) for j in range(ncols))
     if len(cells) == 1:
+        if kind == "paren":
+            return "( " + fmt(cells[0]) + " )"
+        if kind == "determinant":
+            return "│ " + fmt(cells[0]) + " │"
         return "[ " + fmt(cells[0]) + " ]"
+    glyphs = {
+        "bracket": ("⎡", "⎢", "⎣", "⎤", "⎥", "⎦"),
+        "paren": ("⎛", "⎜", "⎝", "⎞", "⎟", "⎠"),
+        "determinant": ("│", "│", "│", "│", "│", "│"),
+    }[kind]
     lines = []
     for idx, row in enumerate(cells):
-        left = "⎡" if idx == 0 else ("⎣" if idx == len(cells) - 1 else "⎢")
-        right = "⎤" if idx == 0 else ("⎦" if idx == len(cells) - 1 else "⎥")
+        left = glyphs[0] if idx == 0 else (glyphs[2] if idx == len(cells) - 1 else glyphs[1])
+        right = glyphs[3] if idx == 0 else (glyphs[5] if idx == len(cells) - 1 else glyphs[4])
         lines.append(f"{left} {fmt(row)} {right}")
     return "\n".join(lines)
 
 def _matrix_spans(text: str):
     spans = []
+    def add(st,en,rows,kind):
+        if rows and all(rows) and not any(st < e and a < en for a,e,_,_,_ in spans):
+            spans.append((st,en,_matrix_unicode(rows,kind),rows,kind))
     for m in _MATRIX_NESTED_RE.finditer(text):
-        rows = [row.split(",") for row in re.findall(r"\[([^\[\]]*)\]", m.group(1))]
-        if rows:
-            spans.append((m.start(), m.end(), _matrix_unicode(rows), rows))
+        rows=[row.split(",") for row in re.findall(r"\[([^\[\]]*)\]",m.group(1))]
+        add(m.start(),m.end(),rows,"bracket")
+    for m in _MATRIX_PAREN_RE.finditer(text):
+        rows=[row.split(",") for row in re.findall(r"\(([^()]*)\)",m.group(1))]
+        if len(rows)>=2 and all(len(r)>=2 for r in rows):
+            add(m.start(),m.end(),rows,"paren")
+    for m in _MATRIX_DET_RE.finditer(text):
+        rows=[row.strip().split() for row in m.group(1).split(";")]
+        if len(rows)>=2 and all(len(r)>=2 for r in rows):
+            add(m.start(),m.end(),rows,"determinant")
     for m in _MATRIX_ROWVEC_RE.finditer(text):
-        cells = m.group(1).split()
-        if len(cells) >= 2 and not any(m.start() < e and st < m.end() for st, e, _ in spans):
-            spans.append((m.start(), m.end(), _matrix_unicode([cells]), [cells]))
+        cells=m.group(1).split()
+        if len(cells)>=2:
+            add(m.start(),m.end(),[cells],"bracket")
     spans.sort()
     return spans
 
-def _matrix_table_html(rows) -> str:
-    # /help-er rich table phone-e render hoy, tg-math hoy na -- tai matrix
-    # native rich table (bordered) hishebe jabe, exact row/col structure.
-    trs = "".join("<tr>" + "".join(
-        f'<td align="center">{_html_mod.escape(c.strip())}</td>' for c in row) + "</tr>"
-        for row in rows)
-    return f"<table bordered>{trs}</table>"
-
-def _matrix_blocks_html(text: str):
-    """Returns (html_blocks, found). Text -> <p>, matrix -> <pre> bracket art."""
+def _matrix_blocks_html(text: str, prefix: str = ""):
+    """Compact exact structure: bracket/determinant glyphs in <pre>.
+    Rich <table bordered> renders full-width with huge cells on Amir's
+    phone and inline <tg-math>\\begin{bmatrix} rendered blank, so the
+    guaranteed-visible compact form is monospace bracket art, kept on
+    the same line as the option label / fraction prefix."""
     if not text:
         return [], False
-    spans = _matrix_spans(text)
+    spans=_matrix_spans(text)
     if not spans:
-        return [f"<p>{_html_mod.escape(text)}</p>"], False
-    blocks, last = [], 0
-    for st, en, uni, rows in spans:
-        seg = text[last:st].strip()
-        if seg:
-            blocks.append(f"<p>{_html_mod.escape(seg)}</p>")
-        blocks.append(_matrix_table_html(rows))
-        last = en
-    seg = text[last:].strip()
+        return [f"<p>{_html_mod.escape(prefix+text)}</p>"], False
+    blocks=[]; last=0; first=True
+    for st,en,uni,rows,kind in spans:
+        seg=text[last:st]
+        lead=(prefix if first else "")+seg
+        art=uni.split("\n")
+        if lead.strip():
+            indent=" "*len(lead)
+            lines=[lead+art[0]]+[indent+x for x in art[1:]]
+        else:
+            lines=art
+        blocks.append("<pre>"+_html_mod.escape("\n".join(lines))+"</pre>")
+        last=en; first=False
+    seg=text[last:].strip()
     if seg:
-        blocks.append(f"<p>{_html_mod.escape(seg)}</p>")
+        # short trailing text stays adjacent to last matrix row
+        if len(seg)<=40 and blocks:
+            blocks[-1]=blocks[-1][:-6]+" "+_html_mod.escape(seg)+"</pre>"
+        else:
+            blocks.append(f"<p>{_html_mod.escape(seg)}</p>")
     return blocks, True
 
 def _matrix_plain(text: str) -> str:
-    spans = _matrix_spans(text or "")
+    spans=_matrix_spans(text or "")
     if not spans:
         return text or ""
-    out, last = [], 0
-    for st, en, uni, rows in spans:
-        out.append(text[last:st]); out.append("\n" + uni + "\n"); last = en
+    out=[]; last=0
+    for st,en,uni,rows,kind in spans:
+        out.append(text[last:st]); out.append(uni); last=en
     out.append(text[last:])
     return "".join(out).strip()
 
 async def _maybe_send_matrix_rich(chat_id, i: int, total: int, question: str, opts: list):
-    """
-    If question/options contain matrix notation, send the exact-structure
-    Rich Message first. Returns (sent_ok, options_are_matrix).
-    """
-    q_blocks, q_found = _matrix_blocks_html(question)
-    opt_blocks, opt_found = [], False
-    for o in opts:
-        ob, of = _matrix_blocks_html(o)
-        opt_blocks.append((ob, of)); opt_found = opt_found or of
+    q_blocks,q_found=_matrix_blocks_html(question)
+    opt_blocks=[]; opt_found=False
+    for j,o in enumerate(opts):
+        ob,of=_matrix_blocks_html(o,prefix=f"{chr(65+j)}. ")
+        opt_blocks.append((ob,of)); opt_found=opt_found or of
     if not q_found and not opt_found:
         return False, False
-    lines = [f"<p><b>প্রশ্ন ({i+1}/{total})</b></p>"] + q_blocks
-    for j, (ob, of) in enumerate(opt_blocks):
-        if of:
-            lines.append(f"<p><b>{chr(65+j)}.</b></p>"); lines.extend(ob)
-        else:
-            lines.append(f"<p><b>{chr(65+j)}.</b> {_html_mod.escape(opts[j])}</p>")
-    plain = f"প্রশ্ন ({i+1}/{total})\n{_matrix_plain(question)}\n" + "\n".join(
-        f"{chr(65+j)}. {_matrix_plain(o)}" for j, o in enumerate(opts))
-    r = await send_rich_html_msg(chat_id, "".join(lines),
-                                 fallback_text=f"<pre>{_html_mod.escape(plain)}</pre>")
+    lines=[f"<p><b>প্রশ্ন ({i+1}/{total})</b></p>"]+q_blocks
+    for ob,of in opt_blocks:
+        lines.extend(ob)
+    plain=f"প্রশ্ন ({i+1}/{total})\n{_matrix_plain(question)}\n"+"\n".join(
+        f"{chr(65+j)}. {_matrix_plain(o)}" for j,o in enumerate(opts))
+    r=await send_rich_html_msg(chat_id,"".join(lines),
+                               fallback_text=f"<pre>{_html_mod.escape(plain)}</pre>")
     return bool(r.get("ok")), opt_found
 
-async def handle_poll_again(cache_id: str, user: dict, chat_id: int, start_index: int = None):
+async def handle_poll_again(cache_id: str, user: dict, chat_id: int, start_index: int = None, fresh: bool = False):
     try:
-        await _handle_poll_again_inner(cache_id, user, chat_id, start_index=start_index)
+        await _handle_poll_again_inner(cache_id, user, chat_id, start_index=start_index, fresh=fresh)
     except Exception as e:
         logger.error(f"[PollAgain] CRASHED cache={cache_id[:8]}: {e}")
         await notify_owner(f"⚠️ Poll Solve crashed (cache={cache_id[:8]}): {e}")
 
-async def _handle_poll_again_inner(cache_id: str, user: dict, chat_id: int, start_index: int = None):
+async def _handle_poll_again_inner(cache_id: str, user: dict, chat_id: int, start_index: int = None, fresh: bool = False):
     settings = await db_get_settings()
     tag = settings.get("tag", "")
     exp_footer = settings.get("exp_footer", "")
@@ -40016,35 +40036,42 @@ async def _handle_poll_again_inner(cache_id: str, user: dict, chat_id: int, star
     page = cache["page_number"]
     total = len(mcqs)
 
-    # Resume point: explicit button value vs saved progress — whichever is
-    # FURTHER, so a stale resume button / fresh link click never repeats
-    # polls already sent. Finished set (next >= total) starts fresh.
-    _prog = await dm_progress_get(uid, "poll", cache_id)
-    _saved_next = int((_prog or {}).get("next_index") or 0)
-    if start_index is None:
-        start_index = _saved_next
-    else:
-        start_index = max(int(start_index or 0), _saved_next)
-    if start_index >= total:
+    # Amir 2027-01-01: fresh link/button start must NOT depend on how far
+    # the user progressed earlier in bot DM -- always Q1. Only the explicit
+    # "আবার শুরু করুন" resume button (start_index given, fresh=False)
+    # continues at the next serial.
+    if fresh or start_index is None:
         start_index = 0
         dm_progress_clear(uid, "poll", cache_id)
-
-    if (uid, cache_id) in DM_POLL_ACTIVE:
-        await send_msg(chat_id, "▶️ Poll Practice ইতিমধ্যে চলছে — থামাতে চাইলে <b>/stop</b> লিখো, তারপর আবার শুরু করলে যেখানে থামবে সেখান থেকেই পরেরগুলো আসবে।", parse_mode="HTML")
+        DM_POLL_GENERATION[uid] = DM_POLL_GENERATION.get(uid, 0) + 1
+    else:
+        _prog = await dm_progress_get(uid, "poll", cache_id)
+        _saved_next = int((_prog or {}).get("next_index") or 0)
+        start_index = max(int(start_index or 0), _saved_next)
+        if start_index >= total:
+            start_index = 0
+            dm_progress_clear(uid, "poll", cache_id)
+    _gen = DM_POLL_GENERATION.get(uid, 0)
+    if not fresh and (uid, cache_id) in DM_POLL_ACTIVE:
+        await send_msg(chat_id, "▶️ Poll Practice ইতিমধ্যে চলছে।")
         return
     DM_POLL_ACTIVE.add((uid, cache_id))
     try:
-        await _poll_loop(cache_id, user, chat_id, cache, start_index)
+        await _poll_loop(cache_id, user, chat_id, cache, start_index, generation=_gen)
     finally:
-        DM_POLL_ACTIVE.discard((uid, cache_id))
+        if DM_POLL_GENERATION.get(uid, 0) == _gen:
+            DM_POLL_ACTIVE.discard((uid, cache_id))
 
-async def _poll_loop(cache_id: str, user: dict, chat_id: int, cache: dict, start_index: int):
+async def _poll_loop(cache_id: str, user: dict, chat_id: int, cache: dict, start_index: int, generation: int = 0):
     uid = user.get("id")
     DM_STOP_FLAGS[uid] = False
     await dm_session_set(uid, {"cache_id": cache_id, "kind": "poll", "resume_index": start_index})
     mcqs = cache["mcq_data"]
     topic = cache["topic"]
     total = len(mcqs)
+    _settings = await db_get_settings()
+    tag = _settings.get("tag", "")
+    exp_footer = _settings.get("exp_footer", "")
 
     img_id = cache.get("image_file_id")
     if start_index > 0:
@@ -40074,6 +40101,8 @@ async def _poll_loop(cache_id: str, user: dict, chat_id: int, cache: dict, start
     for i, mcq in enumerate(mcqs):
         if i < start_index:
             continue
+        if DM_POLL_GENERATION.get(uid, 0) != generation:
+            return  # superseded by a fresh link start
         if DM_STOP_FLAGS.get(uid):
             stopped_by_user = True
             break
@@ -40101,8 +40130,10 @@ async def _poll_loop(cache_id: str, user: dict, chat_id: int, cache: dict, start
             if _opt_matrix:
                 opts = [chr(65 + j) for j in range(len(opts))]
         poll_res = await send_poll(chat_id, q_text, opts, ans_idx, explanation=exp)
-        # Progress after EVERY poll (not only on /stop): leaving without
-        # stopping, bot restart, or re-clicking the link resumes at i+1.
+        if DM_POLL_GENERATION.get(uid, 0) != generation:
+            return
+        # Progress after EVERY poll for the explicit resume button only;
+        # a fresh link click ignores/clears it and starts at Q1.
         dm_progress_set(uid, "poll", cache_id, {"next_index": i + 1, "total": total})
         await dm_session_set(uid, {"cache_id": cache_id, "kind": "poll", "resume_index": i + 1})
         if not poll_res.get("ok"):
@@ -40619,7 +40650,8 @@ async def lq_get(uid: int) -> dict:
 
 async def start_sequential_quiz(chat_id: int, uid: int, uname: str,
                                 cache_id: str, indices: list = None,
-                                mode: str = "quiz", title: str = "🎯 <b>Quiz শুরু হচ্ছে!</b>"):
+                                mode: str = "quiz", title: str = "🎯 <b>Quiz শুরু হচ্ছে!</b>",
+                                fresh: bool = False):
     cache = await db_get_mcq_cache(cache_id)
     if not cache:
         await send_msg(chat_id, "❌ Quiz পাওয়া যায়নি! Link টা সঠিক কিনা দেখো।")
@@ -40627,14 +40659,19 @@ async def start_sequential_quiz(chat_id: int, uid: int, uname: str,
 
     all_mcqs = cache["mcq_data"]
 
-    # Resume (Amir 2026-12-31): plain link click / Same Quiz with an
-    # unfinished run of THIS cache continues from the next unanswered
-    # question, never from question 1. Sources, in order: live qs state
-    # (left without stopping), then saved per-cache progress (after /stop
-    # or a restart). Explicit indices (resume button / mistake practice)
-    # are honoured as given; practice mode never touches quiz progress.
+    # Amir 2027-01-01: fresh link/Same Quiz start must NOT depend on old
+    # DM progress -- always Q1, old live/saved session ignored+cleared.
+    # Only explicit resume (indices given) / resume-button path continues
+    # at the next serial without intro steps.
     _resumed_from = None
-    if indices is None and mode == "quiz":
+    if fresh and mode == "quiz":
+        indices = None
+        dm_progress_clear(uid, "quiz", cache_id)
+        _old = await qs_get(uid)
+        if _old and _old.get("timer_task") and not _old["timer_task"].done():
+            _old["timer_task"].cancel()
+        await qs_del(uid)
+    elif indices is None and mode == "quiz":
         _live = await qs_get(uid)
         if _live and _live.get("cache_id") == cache_id and _live.get("mode", "quiz") == "quiz":
             _src = _live.get("src_indices")
@@ -41050,14 +41087,14 @@ async def handle_quiz_solve(msg: dict, cache_id: str):
     uid = msg["from"]["id"]
     uname = msg["from"].get("username") or msg["from"].get("first_name", "User")
     await db_track_user(uid, uname)
-    await start_sequential_quiz(chat_id, uid, uname, cache_id)
+    await start_sequential_quiz(chat_id, uid, uname, cache_id, fresh=True)
 
 async def handle_quiz_same(cache_id: str, user: dict, chat_id: int):
     """Item 4: 'Same Quiz' button — replay the exact same cached MCQ set as a quiz."""
     uid = user["id"]
     uname = user.get("username") or user.get("first_name", "User")
     await db_track_user(uid, uname)
-    await start_sequential_quiz(chat_id, uid, uname, cache_id, title="🔄 <b>Same Quiz আবার শুরু হচ্ছে!</b>")
+    await start_sequential_quiz(chat_id, uid, uname, cache_id, title="🔄 <b>Same Quiz আবার শুরু হচ্ছে!</b>", fresh=True)
 
 # ============================================================
 # NEW QUIZ
@@ -42882,7 +42919,7 @@ async def handle_message(msg: dict):
         return
     if text.startswith("/start poll_"):
         cache_id = text.replace("/start poll_", "").strip()
-        _spawn_command_task(uid, handle_poll_again(cache_id, msg["from"], chat_id))
+        _spawn_command_task(uid, handle_poll_again(cache_id, msg["from"], chat_id, fresh=True))
         return
     if text.startswith("/start pdfnew_"):
         cache_id = text.replace("/start pdfnew_", "").strip()
@@ -42898,7 +42935,7 @@ async def handle_message(msg: dict):
         return
     if text.startswith("/start qz_"):
         quiz_id = text.split()[1] if len(text.split()) > 1 else text.replace("/start ", "")
-        _spawn_command_task(uid, start_d1_quiz(chat_id, quiz_id, msg["from"]))
+        _spawn_command_task(uid, start_d1_quiz(chat_id, quiz_id, msg["from"], fresh=True))
         return
     if text.startswith("/ocr") and (len(text) == 4 or text[4] in " @\n"):
         if not is_auth:
@@ -44334,7 +44371,7 @@ async def handle_callback(query: dict):
 
         elif data.startswith("pollagain_"):
             cache_id = data.replace("pollagain_", "")
-            _spawn_task(handle_poll_again(cache_id, user, chat_id))
+            _spawn_task(handle_poll_again(cache_id, user, chat_id, fresh=True))
 
         elif data.startswith("quizresume_"):
             resume_uid = int(data.split("_", 1)[1])
@@ -44356,7 +44393,7 @@ async def handle_callback(query: dict):
             # topic's MCQs exist in cache, every subsequent "New Poll" tap
             # reuses that same cached data instead of calling AI again.
             cache_id = data.replace("csvpollnew_", "")
-            _spawn_task(handle_poll_again(cache_id, user, chat_id))
+            _spawn_task(handle_poll_again(cache_id, user, chat_id, fresh=True))
 
         elif data.startswith("pollnew_"):
             cache_id = data.replace("pollnew_", "")
