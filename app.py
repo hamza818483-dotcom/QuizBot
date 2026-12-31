@@ -40063,17 +40063,26 @@ def _matrix_latex_spans(text):
             out.append((m.start(), m.end(), rows, kind))
     return out
 
-_MX_RENDER_VERSION = 2
-_MX_W, _MX_PAD, _MX_FS = 1080, 40, 46
+# ============================================================
+# Exact-view image renderer v3 (Amir 2027-01-01)
+# Real math typesetting: matplotlib mathtext (LaTeX-quality frac/root/
+# integral/limit/sup-sub) for math segments + PIL/raqm for Bangla text
+# + drawn matrix/determinant brackets (mathtext has no matrix env).
+# Auto-detect in code: complex exact-view-needed question/options/
+# explanation -> image system; normal readable -> normal text poll.
+# No manual chapter list at runtime.
+# ============================================================
+_MX_RENDER_VERSION = 3
+_MX_W, _MX_PAD, _MX_FS = 1080, 44, 46
 _MX_INK, _MX_RULE, _MX_BG = (17, 17, 17), (220, 220, 220), (255, 255, 255)
-_MX_BN_RE = re.compile(r"[\u0980-\u09FF]")
-_MX_FRAC_RE = re.compile(r"\\d?frac\{([^{}]+)\}\{([^{}]+)\}|\(([^()]{1,40})\)/\(([^()]{1,40})\)|(?<![\w/])([0-9]+|[A-Za-z]|√\([^()]{1,30}\)|√[A-Za-z0-9²³]+)/(\([^()]{1,40}\)|√\([^()]{1,30}\)|√[A-Za-z0-9²³]+)")
-_MX_SUP_RE = re.compile(r"([A-Za-z0-9\)\]])\^\{?(-?[0-9A-Za-z]+)\}?")
-_MX_SUB_RE = re.compile(r"([A-Za-z0-9\)\]])_(\{?[0-9A-Za-z]+\}?)")
+_MX_BN_RE = re.compile(r"[\u0964-\u0965\u0980-\u09FF]")
 _MX_FONT_CACHE = {}
 _MX_FILE_ID_MEM = {}
-_MX_PNG_MEM = {}  # bounded prewarm cache: key -> png bytes (no DB/R2 storage)
+_MX_PNG_MEM = {}
 _MX_PNG_MEM_MAX = 200
+_MX_MATH_IMG_CACHE = {}
+_MX_SUP_MAP = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺", "0123456789-+")
+_MX_SUB_MAP = str.maketrans("₀₁₂₃₄₅₆₇₈₉₋₊", "0123456789-+")
 
 def _mx_font(kind, size):
     key = (kind, size)
@@ -40081,199 +40090,273 @@ def _mx_font(kind, size):
         return _MX_FONT_CACHE[key]
     from PIL import ImageFont as _F, features as _feat
     layout = _F.Layout.RAQM if _feat.check("raqm") else _F.Layout.BASIC
+    f = None
     if kind in ("bn", "bn_bold"):
-        _ensure_slide_fonts()
-        raw = _slide_fonts_registered["bold" if kind == "bn_bold" else "reg"]
-        f = _F.truetype(BytesIO(raw), size, layout_engine=layout)
-    else:
+        try:
+            _ensure_slide_fonts()
+            raw = _slide_fonts_registered["bold" if kind == "bn_bold" else "reg"]
+            f = _F.truetype(BytesIO(raw), size, layout_engine=layout)
+        except Exception:
+            f = None
+    if f is None:
         import glob as _glob
         pats = {
-            "math": ["/usr/share/fonts/truetype/noto/NotoSerif-Italic.ttf",
-                     "/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf",
-                     "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
-                     "/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf",
-                     "/usr/share/fonts/**/NotoSerif-Italic.ttf",
-                     "/usr/share/fonts/**/DejaVuSerif.ttf"],
-            "math_reg": ["/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
-                         "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
-                         "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
-                         "/usr/share/fonts/**/NotoSerif-Regular.ttf"],
-            "symbol": ["/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf",
-                       "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
-                       "/usr/share/fonts/**/NotoSansMath-Regular.ttf",
-                       "/usr/share/fonts/**/DejaVuSerif.ttf"],
-            "math_bold": ["/usr/share/fonts/truetype/noto/NotoSerif-Bold.ttf",
-                          "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
-                          "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+            "bn": ["/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+                   "/usr/share/fonts/**/NotoSansBengali-Regular.ttf",
+                   "/usr/share/fonts/**/NotoSerifBengali-Regular.ttf"],
+            "bn_bold": ["/usr/share/fonts/truetype/noto/NotoSansBengali-Bold.ttf",
+                        "/usr/share/fonts/**/NotoSansBengali-Bold.ttf",
+                        "/usr/share/fonts/**/NotoSerifBengali-Bold.ttf"],
+            "math": ["/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf",
+                     "/usr/share/fonts/**/DejaVuSerif-Italic.ttf",
+                     "/usr/share/fonts/**/NotoSerif-Italic.ttf"],
+            "math_bold": ["/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+                          "/usr/share/fonts/**/DejaVuSerif-Bold.ttf",
                           "/usr/share/fonts/**/NotoSerif-Bold.ttf"],
+            "text": ["/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+                     "/usr/share/fonts/**/DejaVuSerif.ttf",
+                     "/usr/share/fonts/**/NotoSerif-Regular.ttf"],
         }[kind]
         path = None
         for p in pats:
-            hits = sorted(_glob.glob(p, recursive=True)) if "*" in p else ([p] if os.path.exists(p) else [])
+            hits = sorted(_glob.glob(p, recursive=True))
             if hits:
                 path = hits[0]
                 break
         if not path:
-            raise FileNotFoundError(f"no Latin math font for {kind}")
+            raise FileNotFoundError(f"no font for {kind}")
         f = _F.truetype(path, size, layout_engine=layout)
     _MX_FONT_CACHE[key] = f
     return f
 
-def _mx_pretty(s):
-    s = (s or "")
-    for a, b in ((r"\times", "×"), (r"\cdot", "·"), (r"\pi", "π"), (r"\theta", "θ"),
-                 (r"\lambda", "λ"), (r"\alpha", "α"), (r"\beta", "β"), (r"\infty", "∞"),
-                 (r"\neq", "≠"), (r"\le", "≤"), (r"\ge", "≥"), (r"\pm", "±"),
-                 (r"\mp", "∓"), (r"\in", "∈"), (r"\det", "det"), (r"\,", " "),
-                 (r"\int", "∫"), (r"\sum", "Σ"), (r"\prod", "∏"), (r"\lim", "lim"),
-                 (r"\partial", "∂"), (r"\sin", "sin"), (r"\cos", "cos"), (r"\tan", "tan"),
-                 (r"\sec", "sec"), (r"\cot", "cot"), (r"\log", "log"), (r"\ln", "ln"),
-                 (r"\to", "→"), (r"\rightarrow", "→"), (r"\infty", "∞"),
-                 ("$", ""), (r"\(", ""), (r"\)", ""), (r"\[", ""), (r"\]", "")):
-        s = s.replace(a, b)
-    s = re.sub(r"\\sqrt\{([^{}]+)\}", r"√(\1)", s)
-    _supmap = str.maketrans("0123456789-+", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺")
-    s = re.sub(r"\^\{(-?[0-9]+)\}", lambda m: m.group(1).translate(_supmap), s)
-    s = re.sub(r"\^(-?[0-9]+)", lambda m: m.group(1).translate(_supmap), s)
-    s = s.replace("^(", "(")
-    s = re.sub(r"\\(?:text|mathrm|mathbf|mathit)\{([^{}]+)\}", r"\1", s)
-    return s.replace("*", "·")
-
-_MX_SUP_MAP = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺", "0123456789-+")
-_MX_SUB_MAP = str.maketrans("₀₁₂₃₄₅₆₇₈₉₋₊", "0123456789-+")
-
-def _mx_norm_scripts(text):
-    text = re.sub(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+", lambda m: "^{" + m.group(0).translate(_MX_SUP_MAP) + "}", text or "")
-    text = re.sub(r"[₀₁₂₃₄₅₆₇₈₉₋₊]+", lambda m: "_{" + m.group(0).translate(_MX_SUB_MAP) + "}", text)
-    return text
-
-def _mx_text_segments(text):
-    text = _mx_norm_scripts(text)
-    segs, pos, hits = [], 0, []
-    for m in _MX_FRAC_RE.finditer(text):
-        _num = m.group(1) or m.group(3) or m.group(5)
-        _den = m.group(2) or m.group(4) or m.group(6)
-        hits.append((m.start(), m.end(), ("frac", _num.strip().strip("()"),
-                                           _den.strip().strip("()"))))
-    for m in re.finditer(r"([A-Za-z]\^\([^()]{1,30}\)|[A-Za-z0-9]+)/√\(([^()]{1,40})\)", text):
-        if not any(m.start() < e and a < m.end() for a, e, _ in hits):
-            hits.append((m.start(), m.end(), ("frac", m.group(1), "√(" + m.group(2) + ")")))
-    for m in re.finditer(r"\\sqrt\{([^{}]+)\}|√\(([^()]{1,40})\)", text):
-        if not any(m.start() < e and a < m.end() for a, e, _ in hits):
-            hits.append((m.start(), m.end(), ("sqrt", (m.group(1) or m.group(2)).strip())))
-    for m in re.finditer(r"([A-Za-z0-9\)\]])\^\(([^()]{1,40})\)", text):
-        if not any(m.start() < e and a < m.end() for a, e, _ in hits):
-            hits.append((m.start(), m.end(), ("sup", m.group(1), m.group(2))))
-    for rx, tag in ((_MX_SUP_RE, "sup"), (_MX_SUB_RE, "sub")):
-        for m in rx.finditer(text):
-            if not any(m.start() < e and s < m.end() for s, e, _ in hits):
-                hits.append((m.start(), m.end(), (tag, m.group(1), m.group(2).strip("{}"))))
-    for st, en, seg in sorted(hits):
-        if st > pos:
-            segs.append(("text", text[pos:st]))
-        segs.append(seg)
-        pos = en
-    if pos < len(text):
-        segs.append(("text", text[pos:]))
-    return [s for s in segs if s[0] != "text" or s[1]]
-
-def _mx_tokenize(text):
-    segs, pos = [], 0
-    for st, en, _uni, rows, kind in _matrix_spans(text or ""):
-        segs += _mx_text_segments((text or "")[pos:st])
-        segs.append(("matrix", [[c.strip() for c in r] for r in rows], kind))
-        pos = en
-    segs += _mx_text_segments((text or "")[pos:])
-    return segs
-
-def _mx_probe():
-    from PIL import Image as _I, ImageDraw as _D
-    return _D.Draw(_I.new("RGB", (4, 4)))
-
 _MX_PROBE = None
-
 def _mx_tw(text, f):
     global _MX_PROBE
     if _MX_PROBE is None:
-        _MX_PROBE = _mx_probe()
+        from PIL import Image as _I, ImageDraw as _D
+        _MX_PROBE = _D.Draw(_I.new("RGB", (4, 4)))
     return _MX_PROBE.textlength(text, font=f)
 
-def _mx_text_font(text, size):
-    if _MX_BN_RE.search(text):
-        return _mx_font("bn", size)
-    if any(c in text for c in "∫√Σ∏∂∞∈≤≥≠→"):
-        return _mx_font("symbol", size)
-    return _mx_font("math", size)
+# ---------- source notation -> LaTeX (semantic) ----------
+def _mx_match_paren(s, i):
+    """s[i]=='(' -> index of matching ')' or -1"""
+    depth = 0
+    for j in range(i, len(s)):
+        if s[j] == "(":
+            depth += 1
+        elif s[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return j
+    return -1
+
+def _mx_to_latex(s):
+    s = (s or "").strip()
+    s = s.replace("$", "").replace("\\(", "").replace("\\)", "")
+    s = re.sub(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+", lambda m: "^{" + m.group(0).translate(_MX_SUP_MAP) + "}", s)
+    s = re.sub(r"[₀₁₂₃₄₅₆₇₈₉₋₊]+", lambda m: "_{" + m.group(0).translate(_MX_SUB_MAP) + "}", s)
+    # A/√(B) -> \frac{A}{\sqrt{B}} (before sqrt conversion)
+    s = re.sub(r"([A-Za-z]\^\([^()]{1,40}\)|[A-Za-z]\^\{[^}]{1,40}\})/√\(([^()]{1,60})\)",
+               lambda m: r"\frac{" + _mx_to_latex(m.group(1)) + r"}{\sqrt{" + _mx_to_latex(m.group(2)) + "}}", s)
+    s = re.sub(r"(?<![\w}])([0-9]+|[A-Za-z])/√\(([^()]{1,60})\)",
+               lambda m: r"\frac{" + m.group(1) + r"}{\sqrt{" + _mx_to_latex(m.group(2)) + "}}", s)
+    s = re.sub(r"(?<![\w}])([0-9]+|[A-Za-z])/√([A-Za-z0-9])",
+               r"\\frac{\1}{\\sqrt{\2}}", s)
+    # sqrt: √( ... ) / √x / \sqrt{...} passthrough
+    out, i = [], 0
+    while i < len(s):
+        if s[i] == "√" and i + 1 < len(s) and s[i + 1] == "(":
+            j = _mx_match_paren(s, i + 1)
+            if j > 0:
+                out.append(r"\sqrt{" + _mx_to_latex(s[i + 2:j]) + "}")
+                i = j + 1
+                continue
+        out.append(s[i])
+        i += 1
+    s = "".join(out)
+    s = re.sub(r"√([A-Za-z0-9])", r"\\sqrt{\1}", s)
+    # fractions with parenthesised parts: (A)/(B), A/(B), (A)/B
+    for _ in range(4):
+        prev = s
+        s = re.sub(r"\(([^()]{1,60})\)/\(([^()]{1,60})\)",
+                   lambda m: r"\frac{" + _mx_to_latex(m.group(1)) + "}{" + _mx_to_latex(m.group(2)) + "}", s)
+        s = re.sub(r"(?<![\w}])([0-9]+|[A-Za-z])/\(([^()]{1,60})\)",
+                   lambda m: r"\frac{" + m.group(1) + "}{" + _mx_to_latex(m.group(2)) + "}", s)
+        s = re.sub(r"\(([^()]{1,60})\)/([0-9]+|[A-Za-z])(?![\w])",
+                   lambda m: r"\frac{" + _mx_to_latex(m.group(1)) + "}{" + m.group(2) + "}", s)
+        if s == prev:
+            break
+    # derivative dy/dx, d/dx, d2y/dx2
+    s = re.sub(r"\bd\^?\{?2\}?([A-Za-z])/d([A-Za-z])\^?\{?2\}?",
+               r"\\frac{d^2\1}{d\2^2}", s)
+    s = re.sub(r"\bd([A-Za-z]?)/d([A-Za-z])\b", r"\\frac{d\1}{d\2}", s)
+    # simple fraction coefficient: 1/a, 2/x, a/b (single tokens only)
+    s = re.sub(r"(?<![\w}/])([0-9]+)/([A-Za-z]|[0-9]+)(?![\w])", r"\\frac{\1}{\2}", s)
+    s = re.sub(r"(?<![\w}/])([A-Za-z])/([A-Za-z]|[0-9]+)(?![\w])", r"\\frac{\1}{\2}", s)
+    # exponent parenthesised: e^(...), x^(-1)
+    out, i = [], 0
+    while i < len(s):
+        if s[i] == "^" and i + 1 < len(s) and s[i + 1] == "(":
+            j = _mx_match_paren(s, i + 1)
+            if j > 0:
+                out.append("^{" + _mx_to_latex(s[i + 2:j]) + "}")
+                i = j + 1
+                continue
+        out.append(s[i])
+        i += 1
+    s = "".join(out)
+    s = re.sub(r"\^(-?[0-9A-Za-z])", r"^{\1}", s)
+    s = re.sub(r"_\(([^()]{1,40})\)", r"_{\1}", s)
+    # functions
+    for fn in ("sin", "cos", "tan", "sec", "cot", "cosec", "ln", "log", "lim", "det"):
+        s = re.sub(r"(?<!\\)" + fn + r"(?=[A-Za-z])", "\\\\" + fn + " ", s)
+        s = re.sub(r"(?<!\\)\b" + fn + r"\b", "\\\\" + fn, s)
+    s = s.replace("∫", r"\int ").replace("Σ", r"\sum ").replace("∏", r"\prod ")
+    s = s.replace("∂", r"\partial ")
+    for a, b in (("π", r"\pi "), ("θ", r"\theta "), ("λ", r"\lambda "), ("α", r"\alpha "),
+                 ("β", r"\beta "), ("γ", r"\gamma "), ("φ", r"\phi "), ("ω", r"\omega "),
+                 ("∞", r"\infty "), ("×", r"\times "), ("·", r"\cdot "), ("±", r"\pm "),
+                 ("∓", r"\mp "), ("≤", r"\leq "), ("≥", r"\geq "), ("≠", r"\neq "),
+                 ("∈", r"\in "), ("→", r"\to "), ("°", r"^{\circ}"), ("Δ", r"\Delta "),
+                 ("μ", r"\mu "), ("ρ", r"\rho "), ("σ", r"\sigma "), ("ε", r"\epsilon ")):
+        s = s.replace(a, b)
+    s = s.replace("*", r"\cdot ")
+    s = s.replace("%", r"\%").replace("#", r"\#")
+    # absolute value bars around a fraction/group: \ln|...| -> \left|...\right|
+    s = re.sub(r"\|([^|]{1,80})\|", r"\\left|\1\\right|", s)
+    return s.strip()
+
+_MX_MATH_HINT_RE = re.compile(
+    r"[0-9=<>+\-*/^_()\[\]{}|∫√Σ∏∂∞≤≥≠±×·°]|\\(frac|sqrt|int|sin|cos|tan|sec|cot|ln|log|lim|sum|prod|vec|hat|bar|partial)"
+    r"|\b(sin|cos|tan|sec|cot|cosec|ln|log|lim|det|dx|dy|dt)\b")
+def _mx_is_math_token(tok):
+    if not tok.strip():
+        return False
+    if len(tok) == 1 and tok.isalpha():
+        return True
+    return bool(_MX_MATH_HINT_RE.search(tok))
+
+def _mx_math_image(latex, size):
+    """Return (PIL RGBA image, depth_px) via matplotlib mathtext, cached."""
+    key = (latex, size)
+    hit = _MX_MATH_IMG_CACHE.get(key)
+    if hit:
+        return hit
+    from matplotlib.mathtext import MathTextParser, math_to_image
+    from matplotlib.font_manager import FontProperties
+    from PIL import Image as _I
+    prop = FontProperties(size=max(10, size * 0.37))
+    expr = "$" + latex + "$"
+    parser = MathTextParser("agg")
+    r = parser.parse(expr, dpi=200, prop=prop)
+    depth = float(r[4])
+    buf = BytesIO()
+    math_to_image(expr, buf, prop=prop, dpi=200, format="png")
+    buf.seek(0)
+    img = _I.open(buf).convert("RGBA")
+    img.load()
+    if len(_MX_MATH_IMG_CACHE) > 600:
+        _MX_MATH_IMG_CACHE.clear()
+    _MX_MATH_IMG_CACHE[key] = (img, depth)
+    return img, depth
+
+def _mx_segments(text, size):
+    """Segment into ('text',str) Bangla/prose, ('math',latex), ('matrix',rows,kind).
+    Each segment measured later; math segments carry rendered image."""
+    segs = []
+    pos = 0
+    text = text or ""
+    spans = _matrix_spans(text)
+    chunks = []
+    for st, en, _uni, rows, kind in spans:
+        chunks.append(("raw", text[pos:st]))
+        chunks.append(("matrix", ([[c.strip() for c in r] for r in rows], kind)))
+        pos = en
+    chunks.append(("raw", text[pos:]))
+    for tag, chunk in chunks:
+        if tag == "matrix":
+            segs.append(("matrix", chunk[0], chunk[1]))
+            continue
+        # split Bangla / non-Bangla runs, keep hard line breaks
+        for line_i, line in enumerate(chunk.split("\n")):
+            if line_i:
+                segs.append(("break", ""))
+            for run in re.findall(r"[\u0964-\u0965\u0980-\u09FF][\u0964-\u0965\u0980-\u09FF\s]*|[^\u0964-\u0965\u0980-\u09FF]+", line):
+                if _MX_BN_RE.search(run):
+                    for w in re.split(r"(\s+)", run):
+                        if w:
+                            segs.append(("text", w))
+                else:
+                    for tok in re.split(r"(\s+)", run):
+                        if not tok:
+                            continue
+                        if not tok.strip():
+                            segs.append(("text", " "))
+                        elif _mx_is_math_token(tok):
+                            _m = re.match(r"^(.*?)([।,;:]+)$", tok)
+                            if _m and _m.group(1):
+                                segs.append(("math", _mx_to_latex(_m.group(1))))
+                                segs.append(("text", _m.group(2)))
+                            else:
+                                segs.append(("math", _mx_to_latex(tok)))
+                        else:
+                            segs.append(("text", tok))
+    return segs
 
 def _mx_measure(seg, size):
     kind = seg[0]
+    if kind == "break":
+        return 0, 0, 0
     if kind == "text":
-        f = _mx_text_font(seg[1], size)
+        f = _mx_font("bn" if _MX_BN_RE.search(seg[1]) else "text", size)
         asc, desc = f.getmetrics()
-        w = _mx_tw(_mx_pretty(seg[1]) if not _MX_BN_RE.search(seg[1]) else seg[1], f)
+        w = _mx_tw(seg[1], f)
         if not seg[1].strip():
-            w = max(w, size * 0.38)
+            w = max(w, size * 0.34)
         return w, asc + desc, asc
-    if kind in ("sup", "sub"):
-        f, fs = _mx_text_font(seg[1], size), _mx_text_font(seg[2], int(size * 0.68))
-        asc, desc = f.getmetrics()
-        return _mx_tw(seg[1], f) + _mx_tw(_mx_pretty(seg[2]), fs), asc + desc, asc
-    if kind == "frac":
-        s = int(size * 0.82)
-        f = _mx_text_font(seg[1] + seg[2], s)
-        asc, desc = f.getmetrics()
-        w = max(_mx_tw(_mx_pretty(seg[1]), f), _mx_tw(_mx_pretty(seg[2]), f)) + 22
-        half = asc + desc + 8
-        return w, half * 2, half + int(size * 0.34)
-    if kind == "sqrt":
-        f = _mx_font("symbol", size)
-        asc, desc = f.getmetrics()
-        return _mx_tw("√", f) + _mx_tw(_mx_pretty(seg[1]), f) + 14, asc + desc + 10, asc + 10
+    if kind == "math":
+        img, depth = _mx_math_image(seg[1], size)
+        return img.width, img.height, img.height - depth
     if kind == "matrix":
         rows = seg[1]
         ncols = max(len(r) for r in rows)
-        col_w = []
-        for j in range(ncols):
-            col_w.append(max((_mx_cell_measure(r[j], size)[0] if j < len(r) else 0) for r in rows))
-        cell_h = int(size * 1.32)
-        w = sum(col_w) + (ncols - 1) * 34 + 60
-        h = len(rows) * cell_h + 16
+        col_w = [max((_mx_cell_measure(r[j], size)[0] if j < len(r) else 0) for r in rows)
+                 for j in range(ncols)]
+        row_h = [max((_mx_cell_measure(c, size)[1] for c in r), default=size) + 18 for r in rows]
+        w = sum(col_w) + (ncols - 1) * 40 + 72
+        h = sum(row_h) + 20
         return w, h, h / 2 + size * 0.34
     raise ValueError(seg)
 
 def _mx_cell_measure(cell, size):
-    segs = _mx_text_segments(cell or "")
+    segs = _mx_segments(cell or "", size)
     if not segs:
         return 0, size, size * 0.8
     ms = [_mx_measure(s, size) for s in segs]
     return sum(m[0] for m in ms), max(m[1] for m in ms), max(m[2] for m in ms)
 
 def _mx_wrap(segs, max_w, size):
-    atoms = []
-    for seg in segs:
-        if seg[0] == "text":
-            for p in re.split(r"(\s+)", seg[1]):
-                for run in re.findall(r"[\u0980-\u09FF]+|[^\u0980-\u09FF]+", p):
-                    if run:
-                        atoms.append((("text", run),) + _mx_measure(("text", run), size))
-        else:
-            atoms.append((seg,) + _mx_measure(seg, size))
     lines, cur, cur_w = [], [], 0.0
-    for atom in atoms:
-        seg, w = atom[0], atom[1]
+    for seg in segs:
+        if seg[0] == "break":
+            lines.append(cur)
+            cur, cur_w = [], 0.0
+            continue
+        w, h, base = _mx_measure(seg, size)
         blank = seg[0] == "text" and not seg[1].strip()
         if blank and not cur:
             continue
-        if cur and cur_w + w > max_w and not blank:
+        _punct = seg[0] == "text" and seg[1].strip() in ("?", "।", ",", ".", ";", ":")
+        if cur and cur_w + w > max_w and not blank and not (_punct and cur_w + w <= max_w + 40):
             lines.append(cur)
             cur, cur_w = [], 0.0
             if blank:
                 continue
-        cur.append(atom)
+        cur.append((seg, w, h, base))
         cur_w += w
-    if cur:
+    if cur or not lines:
         lines.append(cur)
-    return lines or [[]]
+    return lines
 
 def _mx_line_h(line):
     if not line:
@@ -40282,98 +40365,90 @@ def _mx_line_h(line):
     below = max(a[2] - a[3] for a in line)
     return above, below, above + below
 
-def _mx_block_h(lines, leading=14):
-    return sum(_mx_line_h(l)[2] + leading for l in lines) - (leading if lines else 0)
+def _mx_block_h(lines, leading=16):
+    if not lines:
+        return 0
+    return sum(_mx_line_h(l)[2] + leading for l in lines) - leading
 
-def _mx_draw_seg(d, seg, x, baseline, size):
+def _mx_draw_seg(img, d, seg, x, baseline, size):
     kind = seg[0]
     if kind == "text":
-        f = _mx_text_font(seg[1], size)
-        txt = seg[1] if _MX_BN_RE.search(seg[1]) else _mx_pretty(seg[1])
-        d.text((x, baseline), txt, font=f, fill=_MX_INK, anchor="ls")
-    elif kind in ("sup", "sub"):
-        f, fs = _mx_text_font(seg[1], size), _mx_text_font(seg[2], int(size * 0.68))
+        f = _mx_font("bn" if _MX_BN_RE.search(seg[1]) else "text", size)
         d.text((x, baseline), seg[1], font=f, fill=_MX_INK, anchor="ls")
-        dy = -int(size * 0.42) if kind == "sup" else int(size * 0.18)
-        d.text((x + _mx_tw(seg[1], f), baseline + dy), _mx_pretty(seg[2]),
-               font=fs, fill=_MX_INK, anchor="ls")
-    elif kind == "frac":
-        w, h, base = _mx_measure(seg, size)
-        f = _mx_text_font(seg[1] + seg[2], int(size * 0.82))
-        axis = baseline - int(size * 0.34)
-        d.line([(x + 4, axis), (x + w - 4, axis)], fill=_MX_INK, width=3)
-        d.text((x + w / 2, axis - 8), _mx_pretty(seg[1]), font=f, fill=_MX_INK, anchor="ms")
-        d.text((x + w / 2, axis + 8 + f.getmetrics()[0]), _mx_pretty(seg[2]),
-               font=f, fill=_MX_INK, anchor="ms")
-    elif kind == "sqrt":
-        f = _mx_font("symbol", size)
-        d.text((x, baseline), "√", font=f, fill=_MX_INK, anchor="ls")
-        _sx = x + _mx_tw("√", f)
-        d.text((_sx + 6, baseline), _mx_pretty(seg[1]), font=f, fill=_MX_INK, anchor="ls")
-        _top = baseline - f.getmetrics()[0] - 4
-        d.line([(_sx, _top), (_sx + 6 + _mx_tw(_mx_pretty(seg[1]), f) + 6, _top)], fill=_MX_INK, width=3)
+    elif kind == "math":
+        mimg, depth = _mx_math_image(seg[1], size)
+        img.paste(mimg, (int(x), int(baseline - (mimg.height - depth))), mimg)
     elif kind == "matrix":
         w, h, base = _mx_measure(seg, size)
-        _mx_draw_matrix(d, seg[1], seg[2], x, baseline - base, w, h, size)
+        _mx_draw_matrix(img, d, seg[1], seg[2], x, baseline - base, w, h, size)
 
-def _mx_draw_matrix(d, rows, kind, x, top, w, h, size):
+def _mx_draw_matrix(img, d, rows, kind, x, top, w, h, size):
     ncols = max(len(r) for r in rows)
     col_w = [max((_mx_cell_measure(r[j], size)[0] if j < len(r) else 0) for r in rows)
              for j in range(ncols)]
-    cell_h = (h - 16) / len(rows)
+    row_h = [max((_mx_cell_measure(c, size)[1] for c in r), default=size) + 18 for r in rows]
     lw = 4
     if kind == "bracket":
-        for bx, sgn in ((x + 8, 1), (x + w - 8, -1)):
+        for bx, sgn in ((x + 10, 1), (x + w - 10, -1)):
             d.line([(bx, top + 4), (bx, top + h - 4)], fill=_MX_INK, width=lw)
-            d.line([(bx, top + 4), (bx + sgn * 16, top + 4)], fill=_MX_INK, width=lw)
-            d.line([(bx, top + h - 4), (bx + sgn * 16, top + h - 4)], fill=_MX_INK, width=lw)
+            d.line([(bx, top + 4), (bx + sgn * 18, top + 4)], fill=_MX_INK, width=lw)
+            d.line([(bx, top + h - 4), (bx + sgn * 18, top + h - 4)], fill=_MX_INK, width=lw)
     elif kind == "determinant":
-        for bx in (x + 8, x + w - 8):
+        for bx in (x + 10, x + w - 10):
             d.line([(bx, top + 4), (bx, top + h - 4)], fill=_MX_INK, width=lw)
-    else:  # paren
-        for bx, sgn in ((x + 22, 1), (x + w - 22, -1)):
-            pts = [(bx - sgn * 16 * math.sin(math.pi * (t / 40)),
+    else:
+        for bx, sgn in ((x + 26, 1), (x + w - 26, -1)):
+            pts = [(bx - sgn * 18 * math.sin(math.pi * (t / 40)),
                     top + 4 + (t / 40) * (h - 8)) for t in range(41)]
             d.line(pts, fill=_MX_INK, width=lw, joint="curve")
-    cx = x + 30
-    for j in range(ncols):
-        for i, row in enumerate(rows):
+    cy = top + 10
+    for i, row in enumerate(rows):
+        cx = x + 36
+        for j in range(ncols):
             if j < len(row):
-                segs = _mx_text_segments(row[j])
+                segs = _mx_segments(row[j], size)
                 cw, ch, cbase = _mx_cell_measure(row[j], size)
                 sx = cx + (col_w[j] - cw) / 2
-                baseline = top + 8 + cell_h * (i + 0.5) + size * 0.34
+                baseline = cy + row_h[i] / 2 + size * 0.34
                 for s in segs:
-                    _mx_draw_seg(d, s, sx, baseline, size)
+                    _mx_draw_seg(img, d, s, sx, baseline, size)
                     sx += _mx_measure(s, size)[0]
-        cx += col_w[j] + 34
+            cx += col_w[j] + 40
+        cy += row_h[i]
 
-def _mx_draw_lines(d, lines, x, y, size, leading=14):
+def _mx_draw_lines(img, d, lines, x, y, size, leading=16):
     for line in lines:
         above, below, lh = _mx_line_h(line)
         baseline, cx = y + above, x
         for seg, w, h, base in line:
-            _mx_draw_seg(d, seg, cx, baseline, size)
+            _mx_draw_seg(img, d, seg, cx, baseline, size)
             cx += w
         y += lh + leading
     return y
 
+def _mx_fit_size(all_segs, inner):
+    size = _MX_FS
+    widest = 0
+    for segs in all_segs:
+        for s in segs:
+            if s[0] in ("matrix", "math"):
+                widest = max(widest, _mx_measure(s, size)[0])
+    if widest > inner - 70:
+        size = max(26, int(size * (inner - 70) / widest))
+    return size
+
 def _render_matrix_mcq_png(i, total, question, opts):
     from PIL import Image as _I, ImageDraw as _D
     inner = _MX_W - 2 * _MX_PAD
-    q_segs, opt_segs = _mx_tokenize(question), [_mx_tokenize(o) for o in opts]
-    # shrink whole image font if a matrix is wider than the card
-    size = _MX_FS
-    widest = 0
-    for segs in [q_segs] + opt_segs:
-        for s in segs:
-            if s[0] == "matrix":
-                widest = max(widest, _mx_measure(s, size)[0])
-    if widest > inner - 60:
-        size = max(28, int(size * (inner - 60) / widest))
+    q_segs = _mx_segments(question, _MX_FS)
+    opt_segs = [_mx_segments(o, _MX_FS) for o in opts]
+    size = _mx_fit_size([q_segs] + opt_segs, inner)
+    if size != _MX_FS:
+        q_segs = _mx_segments(question, size)
+        opt_segs = [_mx_segments(o, size) for o in opts]
     q_lines = _mx_wrap(q_segs, inner, size)
-    label_w = 58
-    half = (inner - 36) / 2
+    label_w = 62
+    half = (inner - 40) / 2
     opt_widths = [sum(_mx_measure(s, size)[0] for s in segs) for segs in opt_segs]
     two_col = len(opts) >= 4 and all(label_w + w <= half for w in opt_widths)
     if two_col:
@@ -40382,41 +40457,109 @@ def _render_matrix_mcq_png(i, total, question, opts):
         row_h = [max(_mx_block_h(opt_lines[r * 2]),
                      _mx_block_h(opt_lines[r * 2 + 1]) if r * 2 + 1 < len(opts) else 0)
                  for r in range(nrows)]
-        opts_h = sum(row_h) + 26 * (nrows - 1)
+        opts_h = sum(row_h) + 30 * (nrows - 1)
     else:
         opt_lines = [_mx_wrap(s, inner - label_w, size) for s in opt_segs]
-        opts_h = sum(_mx_block_h(l) for l in opt_lines) + 26 * (len(opts) - 1)
-    header_h = 64
-    height = int(_MX_PAD + header_h + 18 + _mx_block_h(q_lines) + 34 + opts_h + _MX_PAD)
+        opts_h = sum(_mx_block_h(l) for l in opt_lines) + 30 * (len(opts) - 1)
+    header_h = 68
+    height = int(_MX_PAD + header_h + 22 + _mx_block_h(q_lines) + 40 + opts_h + _MX_PAD)
     img = _I.new("RGB", (_MX_W, height), _MX_BG)
     d = _D.Draw(img)
     d.text((_MX_PAD, _MX_PAD), f"প্রশ্ন ({i + 1}/{total})",
            font=_mx_font("bn_bold", 44), fill=_MX_INK, anchor="la")
     d.line([(_MX_PAD, _MX_PAD + header_h), (_MX_W - _MX_PAD, _MX_PAD + header_h)],
            fill=_MX_RULE, width=2)
-    y = _mx_draw_lines(d, q_lines, _MX_PAD, _MX_PAD + header_h + 18, size) + 20
+    y = _mx_draw_lines(img, d, q_lines, _MX_PAD, _MX_PAD + header_h + 22, size) + 24
 
     def draw_option(j, ox, oy):
-        above = _mx_line_h(opt_lines[j][0])[0] if opt_lines[j] else size
+        above = _mx_line_h(opt_lines[j][0])[0] if opt_lines[j] and opt_lines[j][0] else size
         d.text((ox, oy + above), f"{chr(65 + j)}.",
                font=_mx_font("math_bold", size), fill=_MX_INK, anchor="ls")
-        _mx_draw_lines(d, opt_lines[j], ox + label_w, oy, size)
+        _mx_draw_lines(img, d, opt_lines[j], ox + label_w, oy, size)
 
     if two_col:
         for r in range(nrows):
             draw_option(r * 2, _MX_PAD, y)
             if r * 2 + 1 < len(opts):
-                draw_option(r * 2 + 1, _MX_PAD + half + 36, y)
-            y += row_h[r] + 26
+                draw_option(r * 2 + 1, _MX_PAD + half + 40, y)
+            y += row_h[r] + 30
     else:
         for j in range(len(opts)):
             draw_option(j, _MX_PAD, y)
-            y += _mx_block_h(opt_lines[j]) + 26
+            y += _mx_block_h(opt_lines[j]) + 30
     buf = BytesIO()
     img.save(buf, format="PNG", optimize=True)
     return buf.getvalue()
 
-async def _send_matrix_image(chat_id, i, total, question, opts):
+def _render_explanation_pngs(i, total, explanation):
+    """Explanation exact image(s); long text paginates cleanly by line."""
+    from PIL import Image as _I, ImageDraw as _D
+    inner = _MX_W - 2 * _MX_PAD
+    size = 42
+    segs = _mx_segments(explanation or "", size)
+    size = _mx_fit_size([segs], inner) if segs else size
+    size = min(size, 42)
+    segs = _mx_segments(explanation or "", size)
+    lines = _mx_wrap(segs, inner, size)
+    header_h = 68
+    max_body = 1500
+    pages, cur, cur_h = [], [], 0
+    for line in lines:
+        lh = _mx_line_h(line)[2] + 16
+        if cur and cur_h + lh > max_body:
+            pages.append(cur)
+            cur, cur_h = [], 0
+        cur.append(line)
+        cur_h += lh
+    if cur or not pages:
+        pages.append(cur)
+    out = []
+    for p, page_lines in enumerate(pages):
+        body_h = _mx_block_h(page_lines)
+        height = int(_MX_PAD + header_h + 22 + body_h + _MX_PAD)
+        img = _I.new("RGB", (_MX_W, height), _MX_BG)
+        d = _D.Draw(img)
+        title = f"ব্যাখ্যা ({i + 1}/{total})" + (f" — {p + 1}/{len(pages)}" if len(pages) > 1 else "")
+        d.text((_MX_PAD, _MX_PAD), title, font=_mx_font("bn_bold", 44),
+               fill=_MX_INK, anchor="la")
+        d.line([(_MX_PAD, _MX_PAD + header_h), (_MX_W - _MX_PAD, _MX_PAD + header_h)],
+               fill=_MX_RULE, width=2)
+        _mx_draw_lines(img, d, page_lines, _MX_PAD, _MX_PAD + header_h + 22, size)
+        buf = BytesIO()
+        img.save(buf, format="PNG", optimize=True)
+        out.append(buf.getvalue())
+    return out
+
+# ---------- auto-detect (code, no chapter list) ----------
+_COMPLEX_MATH_RES = [
+    re.compile(r"∫|\\i?int\b"),
+    re.compile(r"\bdy/dx\b|\bd/dx\b|∂|\\partial|d\^2y/dx"),
+    re.compile(r"\\lim|\blim\s*[_({]|Σ|∏|\\sum|\\prod"),
+    re.compile(r"\\d?frac\{"),
+    re.compile(r"\([^()]{1,40}\)/\([^()]{1,40}\)"),
+    re.compile(r"[0-9A-Za-z]/\([^()]{1,40}\)"),
+    re.compile(r"√\(|\\sqrt\{|/√|√[^\s]{0,12}[²³^]"),
+    re.compile(r"\^\(|\^-|e\^|\(sin|cos|tan|sec|cot\)\^|(sin|cos|tan|sec|cot)\^-1|⁻¹"),
+    re.compile(r"(log|ln)[_\s]*[0-9A-Za-z]?\s*\([^)]*[/√^]"),
+    re.compile(r"(sin|cos|tan|sec|cot)[^\s]{0,16}[/√]"),
+    re.compile(r"\\vec\{|\\hat\{|\\bar\{"),
+    re.compile(r"(?<![\w/])[0-9]+/[A-Za-z](?![\w])\s*(sin|cos|tan|sec|cot|ln|log|e\^)"),
+    re.compile(r"\[\[|\|[^|]{1,60};[^|]{1,60}\|"),
+]
+def _complex_math_found(text: str) -> bool:
+    t = text or ""
+    return any(rx.search(t) for rx in _COMPLEX_MATH_RES)
+
+def _exact_image_needed(question="", opts=None, explanation="") -> bool:
+    """Auto-detect: complex exact-view-needed -> image; normal -> text."""
+    texts = [question or "", explanation or ""] + list(opts or [])
+    return any(_matrix_spans(t) or _complex_math_found(t) for t in texts if t)
+
+def _explanation_image_needed(explanation="") -> bool:
+    t = explanation or ""
+    return bool(t.strip()) and bool(_matrix_spans(t) or _complex_math_found(t))
+
+async def _send_matrix_image(chat_id, i, total, question, opts, reply_to=None):
     """True if exact image sent. Cache: memory -> D1 file_id -> render+upload."""
     payload = json.dumps([_MX_RENDER_VERSION, i, total, question, list(opts)],
                          ensure_ascii=False, separators=(",", ":"))
@@ -40430,7 +40573,7 @@ async def _send_matrix_image(chat_id, i, total, question, opts):
         except Exception:
             fid = None
     if fid:
-        r = await send_photo_by_id(chat_id, fid, "")
+        r = await send_photo_by_id(chat_id, fid, "", reply_to_message_id=reply_to)
         if r.get("ok"):
             _MX_FILE_ID_MEM[key] = fid
             return (r.get("result") or {}).get("message_id")
@@ -40438,7 +40581,7 @@ async def _send_matrix_image(chat_id, i, total, question, opts):
     png = _MX_PNG_MEM.pop(key, None)
     if png is None:
         png = await asyncio.to_thread(_render_matrix_mcq_png, i, total, question, opts)
-    r = await send_photo(chat_id, png, "")
+    r = await send_photo(chat_id, png, "", reply_to_message_id=reply_to)
     if not r.get("ok"):
         return None
     try:
@@ -40448,23 +40591,6 @@ async def _send_matrix_image(chat_id, i, total, question, opts):
     except Exception:
         pass
     return (r.get("result") or {}).get("message_id")
-
-_COMPLEX_MATH_RES = [
-    re.compile(r"∫|\\i?int\b"),                                  # integral
-    re.compile(r"\bdy/dx\b|\bd/dx\b|∂|\\partial|d\^2y/dx"),  # derivative
-    re.compile(r"\\lim|\blim\s*[_({]|Σ|∏|\\sum|\\prod"),     # limit/sum/product
-    re.compile(r"\\d?frac\{"),                                   # latex fraction
-    re.compile(r"\([^()]{1,40}\)/\([^()]{1,40}\)"),              # (a)/(b)
-    re.compile(r"[0-9A-Za-z]/\([^()]{1,40}\)"),                    # 1/(2a)
-    re.compile(r"√\(|\\sqrt\{|/√|√[^\s]{0,12}[²³^]"),          # root expression
-    re.compile(r"\^\(|\^-|e\^|\(sin|cos|tan|sec|cot\)\^|(sin|cos|tan|sec|cot)\^-1|⁻¹"),  # complex exponent/inverse
-    re.compile(r"(log|ln)[_\s]*[0-9A-Za-z]?\s*\([^)]*[/√^]"),    # log of complex
-    re.compile(r"(sin|cos|tan|sec|cot)[^\s]{0,16}[/√]"),           # trig with frac/root
-    re.compile(r"\\vec\{|\\hat\{|\\bar\{"),                 # vector notation
-]
-def _complex_math_found(text: str) -> bool:
-    t = text or ""
-    return any(rx.search(t) for rx in _COMPLEX_MATH_RES)
 
 _MX_PREWARM_SEM = None
 async def _prewarm_exact_images(mcqs: list):
@@ -40484,8 +40610,8 @@ async def _prewarm_exact_images(mcqs: list):
             opts = [(o or "").strip() or f"Option {j+1}" for j, o in enumerate(mcq.get("options") or [])][:5]
             if not q or len(opts) < 2:
                 continue
-            if not (_matrix_spans(q) or any(_matrix_spans(o) for o in opts)
-                    or _complex_math_found(q) or any(_complex_math_found(o) for o in opts)):
+            _exp = (mcq.get("explanation") or "").strip()
+            if not _exact_image_needed(q, opts, _exp):
                 continue
             payload = json.dumps([_MX_RENDER_VERSION, i, total, q, opts],
                                  ensure_ascii=False, separators=(",", ":"))
@@ -40498,6 +40624,8 @@ async def _prewarm_exact_images(mcqs: list):
                 if len(_MX_PNG_MEM) >= _MX_PNG_MEM_MAX:
                     _MX_PNG_MEM.pop(next(iter(_MX_PNG_MEM)), None)
                 _MX_PNG_MEM[key] = png
+                if _explanation_image_needed(_exp):
+                    await asyncio.to_thread(_render_explanation_pngs, i, total, _exp)
                 done += 1
                 logger.info(f"[Prewarm] exact image q{i+1}/{total} {(time.monotonic()-_t)*1000:.0f}ms {len(png)//1024}KB cache={len(_MX_PNG_MEM)}")
             except Exception as e:
@@ -40512,7 +40640,7 @@ async def db_save_mcq_cache_deduped(topic, mcqs, channel_id=None):
         pass
     return cache_id, reused
 
-async def _maybe_send_matrix_rich(chat_id, i: int, total: int, question: str, opts: list):
+async def _maybe_send_matrix_rich(chat_id, i: int, total: int, question: str, opts: list, first_msg_id=None):
     q_blocks,q_found=_matrix_blocks_html(question)
     opt_blocks=[]; opt_found=False
     for j,o in enumerate(opts):
@@ -40525,7 +40653,7 @@ async def _maybe_send_matrix_rich(chat_id, i: int, total: int, question: str, op
     opt_found = opt_found or opt_complex
     # Exact image first (Amir approved); automatic Unicode fallback below.
     try:
-        _img_msg_id = await _send_matrix_image(chat_id, i, total, question, opts)
+        _img_msg_id = await _send_matrix_image(chat_id, i, total, question, opts, reply_to=first_msg_id)
         if _img_msg_id:
             return True, opt_found, _img_msg_id
         logger.warning(f"[MatrixImg] image send failed q{i+1}/{total}, Unicode fallback")
@@ -40540,9 +40668,102 @@ async def _maybe_send_matrix_rich(chat_id, i: int, total: int, question: str, op
                                fallback_text=f"<pre>{_html_mod.escape(plain)}</pre>")
     return bool(r.get("ok")), opt_found, ((r.get("result") or {}).get("message_id") if r.get("ok") else None)
 
+
+# ---------- explanation exact image (Amir 2027-01-01) ----------
+# Native quiz-poll explanation field is text-only (200 chars), so a
+# complex explanation is sent as an exact image AFTER the user answers
+# (poll_answer update) -- never before, so no answer leak. The image
+# replies to the poll message, keeping the reply chain intact.
+_EXP_IMG_REGISTRY = {}
+_EXP_IMG_SENT = set()
+
+async def _register_explanation_image(poll_id, chat_id, i, total, explanation, reply_id):
+    if not poll_id or not _explanation_image_needed(explanation):
+        return
+    info = {"chat_id": chat_id, "i": i, "total": total,
+            "explanation": explanation, "reply_id": reply_id}
+    _EXP_IMG_REGISTRY[poll_id] = info
+    if len(_EXP_IMG_REGISTRY) > 2000:
+        _EXP_IMG_REGISTRY.pop(next(iter(_EXP_IMG_REGISTRY)), None)
+    try:
+        _spawn_task(d1_set(f"expimgreg_{poll_id}", info, ttl=604800))
+    except Exception:
+        pass
+
+async def _send_explanation_image(info):
+    chat_id, i, total = info["chat_id"], info["i"], info["total"]
+    exp = info["explanation"]
+    payload = json.dumps([_MX_RENDER_VERSION, i, total, exp],
+                         ensure_ascii=False, separators=(",", ":"))
+    key = "expimg_" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    file_ids = None
+    try:
+        hit = await asyncio.wait_for(d1_get(key), timeout=4)
+        if isinstance(hit, dict):
+            file_ids = hit.get("file_ids")
+    except Exception:
+        file_ids = None
+    reply_id = info.get("reply_id")
+    sent_ids = []
+    if file_ids:
+        for fid in file_ids:
+            r = await send_photo_by_id(chat_id, fid, "", reply_to_message_id=reply_id)
+            if not r.get("ok"):
+                sent_ids = []
+                break
+            reply_id = (r.get("result") or {}).get("message_id") or reply_id
+            sent_ids.append(fid)
+        if sent_ids:
+            return True
+    pngs = await asyncio.to_thread(_render_explanation_pngs, i, total, exp)
+    new_ids = []
+    for png in pngs:
+        r = await send_photo(chat_id, png, "", reply_to_message_id=reply_id)
+        if not r.get("ok"):
+            return False
+        reply_id = (r.get("result") or {}).get("message_id") or reply_id
+        try:
+            new_ids.append(r["result"]["photo"][-1]["file_id"])
+        except Exception:
+            pass
+    if new_ids:
+        try:
+            _spawn_task(d1_set(key, {"file_ids": new_ids}, ttl=31536000))
+        except Exception:
+            pass
+    return True
+
+async def _maybe_send_explanation_for_poll(pa: dict):
+    """Answer ashle complex bekkha exact image-e, poll-ke reply kore."""
+    try:
+        poll_id = pa.get("poll_id", "")
+        if not poll_id or poll_id in _EXP_IMG_SENT:
+            return
+        info = _EXP_IMG_REGISTRY.pop(poll_id, None)
+        if not info:
+            try:
+                hit = await asyncio.wait_for(d1_get(f"expimgreg_{poll_id}"), timeout=4)
+                if isinstance(hit, dict) and hit.get("explanation"):
+                    info = hit
+            except Exception:
+                info = None
+        if not info:
+            return
+        _EXP_IMG_SENT.add(poll_id)
+        if len(_EXP_IMG_SENT) > 4000:
+            _EXP_IMG_SENT.clear()
+        try:
+            _spawn_task(d1_del(f"expimgreg_{poll_id}"))
+        except Exception:
+            pass
+        await _send_explanation_image(info)
+    except Exception as e:
+        logger.warning(f"[ExpImg] failed: {e}")
+
 try:
     import quiz as _quiz_mod
     _quiz_mod.MATRIX_SENDER = _maybe_send_matrix_rich
+    _quiz_mod.EXPLANATION_REGISTRAR = _register_explanation_image
 except Exception:
     pass
 
@@ -40667,7 +40888,7 @@ async def _poll_loop(cache_id: str, user: dict, chat_id: int, cache: dict, start
         exp = mcq.get("explanation", "")
         if exp_footer:
             exp = f"{exp}\n{exp_footer}"
-        _rich_ok, _opt_matrix, _matrix_msg_id = await _maybe_send_matrix_rich(chat_id, i, total, q_raw, opts)
+        _rich_ok, _opt_matrix, _matrix_msg_id = await _maybe_send_matrix_rich(chat_id, i, total, q_raw, opts, first_msg_id=first_msg_id)
         if _rich_ok:
             q_text = f"({i+1}/{total}) উপরের প্রশ্নের সঠিক উত্তর কোনটি?"
             if _opt_matrix:
@@ -40675,6 +40896,11 @@ async def _poll_loop(cache_id: str, user: dict, chat_id: int, cache: dict, start
         _reply_id = _matrix_msg_id if _rich_ok else first_msg_id
         poll_res = await send_poll(chat_id, q_text, opts, ans_idx, explanation=exp,
                                    reply_to_message_id=_reply_id)
+        if poll_res.get("ok"):
+            _spawn_task(_register_explanation_image(
+                (poll_res.get("result") or {}).get("poll", {}).get("id"),
+                chat_id, i, total, mcq.get("explanation", ""),
+                (poll_res.get("result") or {}).get("message_id")))
         if poll_res.get("ok") and not first_msg_id:
             first_msg_id = (poll_res.get("result") or {}).get("message_id")
         if DM_POLL_GENERATION.get(uid, 0) != generation:
@@ -41365,7 +41591,7 @@ async def _send_quiz_question_inner(uid: int):
     if st["exp_footer"]:
         exp = f"{exp}\n{st['exp_footer']}"
 
-    _rich_ok, _opt_matrix, _matrix_msg_id = await _maybe_send_matrix_rich(st["chat_id"], _orig_i, total, q_raw, opts)
+    _rich_ok, _opt_matrix, _matrix_msg_id = await _maybe_send_matrix_rich(st["chat_id"], _orig_i, total, q_raw, opts, first_msg_id=st.get("first_msg_id"))
     if _rich_ok:
         q_text = f"({_orig_i+1}/{total}) উপরের প্রশ্নের সঠিক উত্তর কোনটি?"
         if _opt_matrix:
@@ -41388,6 +41614,9 @@ async def _send_quiz_question_inner(uid: int):
         return
 
     st["poll_id"] = poll_r["result"]["poll"]["id"]
+    _spawn_task(_register_explanation_image(
+        st["poll_id"], st["chat_id"], _orig_i, total, mcq.get("explanation", ""),
+        (poll_r.get("result") or {}).get("message_id")))
     st["answered"] = False
     st["timer_task"] = None
     await qs_set(uid, st)
@@ -41440,6 +41669,7 @@ async def _advance_quiz(uid: int):
 async def handle_poll_answer(pa: dict):
     try:
         logger.info(f"[PollAnswer][TRACE] ENTER poll_id={pa.get('poll_id')} uid={pa.get('user',{}).get('id')} option_ids={pa.get('option_ids')}")
+        _spawn_task(_maybe_send_explanation_for_poll(pa))  # complex bekkha image, answer-er pore
         # Live quiz check FIRST (v4) — poll_id based routing
         poll_id_ck = pa.get("poll_id", "")
         if poll_id_ck and poll_id_ck in LIVE_POLL_MAP:
