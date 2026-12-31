@@ -45770,6 +45770,25 @@ async def tg_storage_topics(request: Request):
         return _tg_storage_error(f"Topics fail: {type(e).__name__}: {e}", 502)
 
 
+@app.post("/api/tg-storage/create-topic")
+async def tg_storage_create_topic(request: Request):
+    """{invite, title} + x-api-secret -> forum topic create (userbot)."""
+    if not _auto_csv_authorized(request):
+        return _tg_storage_error("Unauthorized", 403)
+    try:
+        data = await request.json()
+    except Exception:
+        return _tg_storage_error("JSON body lagbe: {invite, title}", 400)
+    try:
+        return await _tg_storage.create_group_topic(
+            data.get("invite") or data.get("link") or "", data.get("title") or "")
+    except _tg_storage.TgStorageError as e:
+        return _tg_storage_error(str(e), e.status)
+    except Exception as e:
+        logger.error(f"[TG-Storage] create-topic fail: {e}", exc_info=True)
+        return _tg_storage_error(f"Create topic fail: {type(e).__name__}: {e}", 502)
+
+
 @app.post("/api/tg-storage/upload")
 async def tg_storage_upload(request: Request, file: UploadFile = File(...),
                             chat_id: str = Form(...), title: str = Form(""),
