@@ -400,6 +400,61 @@ async def start_d1_quiz(chat_id: int, quiz_id: str, user: dict, mistake_qs=None,
     uid = user["id"]
     uname = user.get("first_name", "Student")
 
+    # Resume (Amir 2026-12-31): thamiye abar shuru korle jekhane thamse
+    # sekhan thekei porer gula — link re-click must not reset to Q1.
+    if not mistake_qs:
+        _live = QUIZ_SESSIONS.get(uid)
+        if (_live and _live.get("quiz_id") == quiz_id
+                and 0 < int(_live.get("cur") or 0) < int(_live.get("tot") or 0)):
+            if uid in QUIZ_TIMERS:
+                QUIZ_TIMERS[uid].cancel(); del QUIZ_TIMERS[uid]
+            _live["_stopped"] = False
+            _live["_sending_for"] = None
+            _live["_advancing"] = None
+            _live["chat_id"] = chat_id
+            QUIZ_SESSIONS[uid] = _live
+            await send_msg(chat_id, f"▶️ যেখানে থেমেছিলে সেখান থেকেই চলবে — {_live['cur'] + 1}/{_live['tot']} নম্বর প্রশ্ন থেকে।")
+            await send_quiz_question(chat_id, _live, force=True)
+            return
+        # No live session (bot restarted / stopped long ago): persisted
+        # snapshot for THIS quiz resumes at its saved cur, score kept.
+        try:
+            await _ensure_quiz_sessions_live_table()
+            _rows = await d1_select(
+                "SELECT * FROM quiz_sessions_live WHERE uid=?1 AND quiz_id=?2",
+                [uid, quiz_id])
+        except Exception:
+            _rows = None
+        if _rows:
+            _row = _rows[0]
+            _cur, _tot = int(_row.get("cur") or 0), int(_row.get("tot") or 0)
+            if 0 < _cur < _tot:
+                _qrows = await d1_select("SELECT * FROM quizzes WHERE id=?1", [quiz_id])
+                if _qrows:
+                    _qz = _qrows[0]
+                    _questions = json.loads(_qz["csv_data"])
+                    if len(_questions) == _tot and not _qz.get("shuffle"):
+                        _settings = await db_get_settings()
+                        _session = {
+                            "quiz_id": quiz_id, "name": _qz.get("name", "Quiz"),
+                            "desc": _qz.get("description", ""),
+                            "questions": _questions, "cur": _cur, "tot": _tot,
+                            "right": _row.get("right_count") or 0,
+                            "wrong": _row.get("wrong_count") or 0,
+                            "skip": _row.get("skip_count") or 0,
+                            "timer": _row.get("timer") or 15,
+                            "tag": _settings.get("tag", ""),
+                            "exp": _settings.get("exp_footer", ""),
+                            "chat_id": chat_id, "uname": uname, "uid": uid,
+                            "pid": None, "cor": None,
+                            "q_results": [{"index": i, "type": None} for i in range(_cur)],
+                            "is_mistake": False,
+                        }
+                        QUIZ_SESSIONS[uid] = _session
+                        await send_msg(chat_id, f"▶️ যেখানে থেমেছিলে সেখান থেকেই চলবে — {_cur + 1}/{_tot} নম্বর প্রশ্ন থেকে।")
+                        await send_quiz_question(chat_id, _session, force=True)
+                        return
+
     if mistake_qs:
         questions = mistake_qs
         quiz = {"timer": 15, "tag": "", "exp_footer": "", "name": "Practice", "description": ""}
@@ -1014,10 +1069,11 @@ async def stop_quiz_for_user(uid: int) -> bool:
     session["_sending_for"] = None
     session["_advancing"] = None
     QUIZ_SESSIONS[uid] = session
+    asyncio.create_task(_persist_quiz_session(session))
 
     await tg_post("sendMessage", {
         "chat_id": session["chat_id"],
-        "text": f"⏸️ Quiz থামানো হয়েছে ({session['cur']}/{session['tot']})।",
+        "text": f"⏸️ Quiz থামানো হয়েছে। আবার শুরু করলে {session['cur'] + 1}/{session['tot']} নম্বর প্রশ্ন থেকে চলবে।",
         "reply_markup": {
             "inline_keyboard": [[
                 {"text": "▶️ Resume Quiz", "callback_data": f"quizresume_{uid}"}
