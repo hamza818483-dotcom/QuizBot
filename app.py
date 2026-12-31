@@ -1878,7 +1878,9 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                 common_subject = (groups[0].get("subject") or "").strip()
                 overall_header = (
                     f"🟥<b>{_html_escape(common_subject or 'MCQ')}</b>\n"
-                    f"{sep}{sep}"
+                    + (f"📚 মোট অধ্যায়: {len(groups)} | 🔰 মোট Poll: {total_mcq}\n"
+                       if links_variant == "main_only" else "")
+                    + f"{sep}{sep}"
                 )
                 post_text = overall_header + f"\n{sep}{sep}\n".join(section_texts)
             else:
@@ -1891,7 +1893,10 @@ async def _run_lms_channel_send_job(job_id: str, channel_id: str, thread_id: int
                 out, cur = [], ""
                 _subj = ""
                 if len(groups) > 1:
-                    _subj = (f"🟥<b>{_html_escape((groups[0].get('subject') or 'MCQ'))}</b>\n{sep}{sep}")
+                    _subj = (f"🟥<b>{_html_escape((groups[0].get('subject') or 'MCQ'))}</b>\n"
+                             + (f"📚 মোট অধ্যায়: {len(groups)} | 🔰 মোট Poll: {total_mcq}\n"
+                                if links_variant == "main_only" else "")
+                             + f"{sep}{sep}")
                 elif exam_units:
                     _subj = f"🟥<b>{_html_escape(exam_units[0]['subject'] or 'MCQ')}</b>\n{sep}"
                 for unit in exam_units:
