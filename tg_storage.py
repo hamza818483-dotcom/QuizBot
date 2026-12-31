@@ -448,3 +448,38 @@ async def create_group_topic(invite, title):
     return {"ok": True, "chat_id": existing["chat_id"],
             "topic": {"id": topic_id, "title": title, "closed": False, "pinned": False},
             "created": True}
+
+
+async def list_topic_messages(chat_id, topic_id=None, limit=100):
+    """Chat/topic-er recent message list (id, sender, text head, pinned)."""
+    client = await get_client()
+    entity = await _resolve_entity(client, chat_id)
+    kwargs = {"limit": max(1, min(int(limit or 100), 200))}
+    if topic_id:
+        kwargs["reply_to"] = int(topic_id)
+    out = []
+    async for msg in client.iter_messages(entity, **kwargs):
+        text = (getattr(msg, "message", None) or "")
+        out.append({
+            "id": int(msg.id),
+            "date": msg.date.isoformat() if getattr(msg, "date", None) else None,
+            "sender_id": getattr(msg, "sender_id", None),
+            "pinned": bool(getattr(msg, "pinned", False)),
+            "reply_to": getattr(getattr(msg, "reply_to", None), "reply_to_top_id", None) or getattr(getattr(msg, "reply_to", None), "reply_to_msg_id", None),
+            "text_head": text[:300],
+            "text_len": len(text),
+        })
+    return {"ok": True, "chat_id": _parse_chat_id(chat_id), "topic_id": topic_id,
+            "count": len(out), "messages": out}
+
+
+async def delete_chat_messages(chat_id, message_ids):
+    """Userbot diye message delete (admin hole onner message-o)."""
+    ids = [int(i) for i in (message_ids or []) if str(i).strip().isdigit()]
+    if not ids:
+        raise TgStorageError("message_ids lagbe.", status=400)
+    client = await get_client()
+    entity = await _resolve_entity(client, chat_id)
+    await _with_flood_retry(
+        lambda: client.delete_messages(entity, ids, revoke=True), "delete messages")
+    return {"ok": True, "chat_id": _parse_chat_id(chat_id), "deleted": ids}
