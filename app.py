@@ -39909,13 +39909,21 @@ def _matrix_spans(text: str):
     for m in _MATRIX_NESTED_RE.finditer(text):
         rows = [row.split(",") for row in re.findall(r"\[([^\[\]]*)\]", m.group(1))]
         if rows:
-            spans.append((m.start(), m.end(), _matrix_unicode(rows)))
+            spans.append((m.start(), m.end(), _matrix_unicode(rows), rows))
     for m in _MATRIX_ROWVEC_RE.finditer(text):
         cells = m.group(1).split()
         if len(cells) >= 2 and not any(m.start() < e and st < m.end() for st, e, _ in spans):
-            spans.append((m.start(), m.end(), _matrix_unicode([cells])))
+            spans.append((m.start(), m.end(), _matrix_unicode([cells]), [cells]))
     spans.sort()
     return spans
+
+def _matrix_table_html(rows) -> str:
+    # /help-er rich table phone-e render hoy, tg-math hoy na -- tai matrix
+    # native rich table (bordered) hishebe jabe, exact row/col structure.
+    trs = "".join("<tr>" + "".join(
+        f'<td align="center">{_html_mod.escape(c.strip())}</td>' for c in row) + "</tr>"
+        for row in rows)
+    return f"<table bordered>{trs}</table>"
 
 def _matrix_blocks_html(text: str):
     """Returns (html_blocks, found). Text -> <p>, matrix -> <pre> bracket art."""
@@ -39925,11 +39933,11 @@ def _matrix_blocks_html(text: str):
     if not spans:
         return [f"<p>{_html_mod.escape(text)}</p>"], False
     blocks, last = [], 0
-    for st, en, uni in spans:
+    for st, en, uni, rows in spans:
         seg = text[last:st].strip()
         if seg:
             blocks.append(f"<p>{_html_mod.escape(seg)}</p>")
-        blocks.append(f"<pre>{_html_mod.escape(uni)}</pre>")
+        blocks.append(_matrix_table_html(rows))
         last = en
     seg = text[last:].strip()
     if seg:
@@ -39941,7 +39949,7 @@ def _matrix_plain(text: str) -> str:
     if not spans:
         return text or ""
     out, last = [], 0
-    for st, en, uni in spans:
+    for st, en, uni, rows in spans:
         out.append(text[last:st]); out.append("\n" + uni + "\n"); last = en
     out.append(text[last:])
     return "".join(out).strip()
@@ -40024,7 +40032,7 @@ async def _poll_loop(cache_id: str, user: dict, chat_id: int, cache: dict, start
 
     img_id = cache.get("image_file_id")
     if start_index > 0:
-        await send_msg(chat_id, f"▶️ <b>Poll Practice আবার শুরু!</b>\n\n🌟 Topic: {topic}\n📝 {start_index+1}/{total} নম্বর প্রশ্ন থেকে চলবে।", parse_mode="HTML")
+        pass  # resume: intro/step message na, direct porer numeric serial poll
     else:
         pre_caption = (
             f"🔄 <b>Poll Practice শুরু হচ্ছে!</b>\n\n"
@@ -40630,6 +40638,8 @@ async def start_sequential_quiz(chat_id: int, uid: int, uname: str,
                 else:
                     indices = None
 
+    if _resumed_from is None and indices and indices[0] > 0:
+        _resumed_from = indices[0]
     mcqs = [all_mcqs[i] for i in indices if i < len(all_mcqs)] if indices is not None else all_mcqs
 
     if not mcqs:
@@ -40649,7 +40659,7 @@ async def start_sequential_quiz(chat_id: int, uid: int, uname: str,
         "cache_id": cache_id, "mcqs": mcqs,
         "topic": cache["topic"], "page": cache["page_number"],
         "idx": 0, "right": 0, "wrong": 0, "skip": 0,
-        "wrong_idx": [], "skip_idx": [], "src_indices": indices,
+        "wrong_idx": [], "skip_idx": [], "src_indices": indices, "total_all": len(all_mcqs),
         "chat_id": chat_id, "uname": uname,
         "tag": settings.get("tag", ""), "exp_footer": settings.get("exp_footer", ""),
         "channel_id": cache.get("channel_id", ""), "back_msg_id": source_msg_id(cache),
@@ -40663,6 +40673,10 @@ async def start_sequential_quiz(chat_id: int, uid: int, uname: str,
     page = cache["page_number"]
     total = len(mcqs)
 
+    if _resumed_from:
+        # resume: intro/countdown step na dekhiye direct porer numeric serial
+        await _send_quiz_question(uid)
+        return
     _resume_line = (f"▶️ যেখানে থেমেছিলে সেখান থেকেই চলবে — বাকি {total} টা প্রশ্ন।\n"
                     if _resumed_from else "")
     pre_caption = (
@@ -40731,9 +40745,11 @@ async def _send_quiz_question_inner(uid: int):
     opts = [(o or "").strip() or f"Option {j+1}" for j, o in enumerate(opts)][:4]
     ans_idx = {"A": 0, "B": 1, "C": 2, "D": 3}.get(mcq.get("answer", "A"), 0)
     ans_idx = min(ans_idx, len(opts) - 1)
-    total = len(st["mcqs"])
+    total = st.get("total_all") or len(st["mcqs"])
+    _src = st.get("src_indices")
+    _orig_i = _src[i] if _src and i < len(_src) else i
 
-    q_text = f"({i+1}/{total}) {q_raw}"
+    q_text = f"({_orig_i+1}/{total}) {q_raw}"
     if st["tag"]:
         q_text = f"{st['tag']}\n\n{q_text}"
 
@@ -40741,9 +40757,9 @@ async def _send_quiz_question_inner(uid: int):
     if st["exp_footer"]:
         exp = f"{exp}\n{st['exp_footer']}"
 
-    _rich_ok, _opt_matrix = await _maybe_send_matrix_rich(st["chat_id"], i, total, q_raw, opts)
+    _rich_ok, _opt_matrix = await _maybe_send_matrix_rich(st["chat_id"], _orig_i, total, q_raw, opts)
     if _rich_ok:
-        q_text = f"({i+1}/{total}) উপরের প্রশ্নের সঠিক উত্তর কোনটি?"
+        q_text = f"({_orig_i+1}/{total}) উপরের প্রশ্নের সঠিক উত্তর কোনটি?"
         if _opt_matrix:
             opts = [chr(65 + j) for j in range(len(opts))]
     poll_r = await send_poll(
